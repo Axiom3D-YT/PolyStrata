@@ -194,14 +194,38 @@ GPT4O_PATTERN = (
     r"|\s+"
 )
 
+# The `tekken` / `tekken-num3` pre-tokenizer (Mistral's Tekken tokenizer; llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN and
+# LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3): capitals come before small letters, and tekken-num3 splits numbers into
+# right-aligned groups of three digits (from the right, so "12345" becomes "12" + "345").  Both use ignore_merges.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+"
+    r"|[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+TEKKEN_PATTERNS = {"tekken": TEKKEN_PATTERN, "tekken-num3": TEKKEN_NUM3_PATTERN}
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
-                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN}
+                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN, **TEKKEN_PATTERNS}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
 # Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
-# where ~201 entries cannot be reached via BPE merge chains alone).
-IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
+# where ~201 entries cannot be reached via BPE merge chains alone).  Tekken also sets it.
+IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4", "tekken", "tekken-num3")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 
@@ -879,7 +903,11 @@ def extract(gguf_path, out_dir) -> dict:
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "pre_pattern": tk.pre_pattern,
         "pre_sequence": list(tk.pre_sequence) if tk.pre_sequence else None,
-        "pre_pattern_source": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.raw
+        "pre_pattern_source": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3)"
+                              if tk.pre == "tekken-num3"
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"
+                              if tk.pre == "tekken"
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.raw
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM)"
                               if tk.pre_sequence
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O), with tokenizer.json's "

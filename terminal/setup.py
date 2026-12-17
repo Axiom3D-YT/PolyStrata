@@ -154,6 +154,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+    "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF": "33135485d074dfb14ae97e65f0c42b35b320fa89",   # 2026-12-17
 }
 
 
@@ -1341,6 +1342,30 @@ FAMILIES = {
                              (32785752352, "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"),
                              "mmproj-F16.gguf":
                              (908724544, "39db176176a904b101f5173a4f03e785990f9279f94ab373c4fd629ae7011817")}},
+    # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text only, run by strata-poly from
+    # AtomicChat's MXFP4_MOE split GGUF (two shards, 53.4 GB): 32 GDP recurrent mixers, 8 sparse-attention layers,
+    # 28 MoE layers of 512 experts (top 10 + 1 shared) and 4 dense layers.  The engine reads only MXFP4_MOE for now.
+    # Its default context is 64K (the cache rows are 12,288 B a token); 200K is offered too.  No chat template with
+    # tools comes in the file, so setup writes the model's own (serve/mistral_nemochonk.jinja) into the tokenizer.
+    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)", "by": "Mistral AI; MXFP4_MOE GGUF by AtomicChat",
+                  "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
+                           "default; a 53 GB MXFP4_MOE file, ~57 GB of RAM beside an 8 GB card; text only",
+                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF") +
+                        "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
+                  "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
+                  "tag": "nemochonk-", "name": "mistral-5-nano", "engine": "poly", "vision": False,
+                  "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
+                  "default_context": 65536,
+                  "contexts": [8192, 32768, 65536, 131072, 204800],
+                  "local_template": "serve/mistral_nemochonk.jinja",
+                  "models": {"MXFP4_MOE": {
+                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights; the only quantization "
+                               "this engine version runs",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9, "vram_beside_gb": 7.2}},
+                  "sha256": {"NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf":
+                             (31282506496, "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"),
+                             "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf":
+                             (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7")}},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -4715,7 +4740,7 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 # code by; the families not listed are qwen35moe
 POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
-                   "inkling": ("inkling2_loop", "inkling2")}
+                   "inkling": ("inkling2_loop", "inkling2"), "nemochonk": ("nemochonk",)}
 
 
 def gguf_arch(s: Path) -> str:
@@ -11620,16 +11645,18 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         say("  Context length = how much text the model can see at once (your chat, files, tool output).")
         say("  Longer takes VRAM from the expert cache:")
         row = fam.get("row_bytes", GLM_ROW_BYTES)
+        default_ctx = fam.get("default_context", 32768)
+        ctxs = fam.get("contexts", POLY_CONTEXTS)
         # writing after a prompt that fills the context, tokens/s, on the 8 GB laptop (docs/BACKENDS.md, docs/LFM.md)
         laptop = fam.get("laptop_tps") or ({32768: "52-58", 65536: "42-46", 131072: "28-30"}
                                            if fam.get("ran_on_gb") == 8 else {})
-        for i, c in enumerate(POLY_CONTEXTS, 1):
+        for i, c in enumerate(ctxs, 1):
             on8 = f"; 8 GB card: {laptop[c]} tokens/s after a full prompt" if c in laptop else ""
-            note = f"   (recommended{on8})" if c == 32768 else \
+            note = f"   (recommended{on8})" if c == default_ctx else \
                 f"   ({(c - 32768) * row / 1e9:.1f} GB more VRAM{on8 or '; no long prompt run'})" if c > 32768 else ""
             say(f"  {i}) {c // 1024}K tokens{note}")
-        ctx = POLY_CONTEXTS[int(ask("Context?", [str(i) for i in range(1, len(POLY_CONTEXTS) + 1)],
-                                   str(POLY_CONTEXTS.index(32768) + 1), a.yes)) - 1]
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)],
+                           str(ctxs.index(default_ctx) + 1), a.yes)) - 1]
     ok(f"context: {ctx} tokens")
 
     # the conversation cache: asked once, then kept as the model's run config has it
@@ -11810,6 +11837,14 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             env=dict(os.environ, **gguf_py_env()))   # writes <pack>/tokenizer/
     # a file without a chat template gets the model's own from the model's repository, pinned like the files
     tpl = pack / "tokenizer" / "chat_template.jinja"
+    if fam.get("local_template"):
+        # a converter's GGUF may carry a minimal template (AtomicChat's NemoChonk file has no tools or reasoning
+        # history): bundle the model's full template when the file's own lacks the tool-call form.
+        src_tpl = ROOT / fam["local_template"]
+        cur = tpl.read_text(encoding="utf-8") if tpl.exists() else ""
+        if ("[AVAILABLE_TOOLS]" not in cur or "[TOOL_CALLS]" not in cur) and src_tpl.is_file():
+            tpl.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_tpl, tpl)
     if fam.get("template") and not tpl.exists():
         name, size, sha = fam["template"]
         download(fam["template_hf"] + name, tpl, "chat template")

@@ -349,7 +349,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
-                            parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
+                            MistralOutputParser, mistral_forced_call, parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 try:
@@ -705,7 +705,8 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
                 "dsml": ("<｜User｜>", "<｜Assistant｜>"), "lfm2": ("<|im_start|>",),
-                "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>")}
+                "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>"),
+                "mistral": ("[INST]",)}
 # A model whose turns are not its call format's: Laguna writes GLM's calls, and of its turn tags only <assistant> is
 # one token (<system>, <user> and <tool_response> are text)
 TURN_OPENERS_OF_PRE = {"laguna": ("<assistant>",)}
@@ -8190,18 +8191,21 @@ class Service:
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
-            "inkling" if pre == "inkling2" else "function"
+            "inkling" if pre == "inkling2" else "mistral" if pre in ("tekken", "tekken-num3") else "function"
         self.text_open_ids = []
         if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
+        elif self.call_format == "mistral":
+            self.parser_cls = MistralOutputParser
+            self._force_text = mistral_forced_call
         self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
-                        else "qwen4" if self.qwen4 else None)
+                        else "qwen4" if self.qwen4 else "mistral" if self.call_format == "mistral" else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
-        # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
-        # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
-        self.openai_tools = self.call_format in ("gemma", "dsml") or pre == "laguna"
+        # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's, DeepSeek's
+        # and Mistral's look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
+        self.openai_tools = self.call_format in ("gemma", "dsml", "mistral") or pre == "laguna"
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
@@ -8226,6 +8230,9 @@ class Service:
             for end in ("<|user|>", "<|observation|>", "<|developer|>"):
                 ids = tokenizer.encode(end, parse_special=True)
                 self.stop_ids |= set(ids if len(ids) == 1 else [])
+        elif self.call_format == "mistral":
+            ids = tokenizer.encode("[INST]", parse_special=True)
+            self.stop_ids |= set(ids if len(ids) == 1 else [])
         # Single-token tool-call opening markers for this model family, hard-banned via logit_bias=-100
         # when tool_choice="none" so the rendered tools block stays in the prompt (preserving KV cache
         # prefix reuse) while the sampler cannot open a tool call.
@@ -8239,6 +8246,7 @@ class Service:
                 "dsml": ("<" + DSML + "tool_calls>", "<" + DSML + "invoke", DSML),
                 "lfm2": (LFM2_CALL,),
                 "inkling": ("<|content_invoke_tool_json|>",),
+                "mistral": ("[TOOL_CALLS]",),
             }.get(self.call_format, (CALL_START,))
         ban_ids = []
         for marker in tool_openers:
@@ -11029,7 +11037,10 @@ class Service:
         kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
                   "enable_thinking": not off}
         if off:
-            kwargs.pop("reasoning_effort", None)
+            if self.call_format == "mistral":
+                kwargs["reasoning_effort"] = "low"
+            else:
+                kwargs.pop("reasoning_effort", None)
         elif self.qwen4 and kwargs.get("reasoning_effort") == "medium":
             kwargs["reasoning_effort"] = "high"
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
@@ -11521,7 +11532,10 @@ class Service:
             kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw,
                   "enable_thinking": not off}
             if off:
-                kw.pop("reasoning_effort", None)
+                if self.call_format == "mistral":
+                    kw["reasoning_effort"] = "low"
+                else:
+                    kw.pop("reasoning_effort", None)
             elif self.qwen4 and kw.get("reasoning_effort") == "medium":
                 kw["reasoning_effort"] = "high"
         if self.openai_tools and marked_tools:

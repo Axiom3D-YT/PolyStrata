@@ -24,7 +24,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from serve.frontend import ChatTemplate, InklingOutputParser, JsonOutputParser, OutputParser, parser_for_template
+from serve.frontend import (ChatTemplate, InklingOutputParser, JsonOutputParser, MistralOutputParser, OutputParser,
+                            parser_for_template)
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 from serve import toolformat
 
@@ -48,6 +49,7 @@ MATRIX = {
     "ornith122": ("xml", OutputParser, "function"),
     "groot": ("xml", OutputParser, "function"),
     "inkling": ("other", InklingOutputParser, "inkling"),
+    "nemochonk": ("other", MistralOutputParser, "mistral"),
 }
 
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city.",
@@ -64,6 +66,7 @@ CALLS = {
     "lfm2": ("<|tool_call_start|>[get_weather(city='Paris')]<|tool_call_end|>", "<|im_end|>"),
     "inkling": ('<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}'
                 "<|end_message|>", "<|content_model_end_sampling|>"),
+    "mistral": ('[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}', "</s>"),
 }
 JSON_CALL = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
 
@@ -88,6 +91,10 @@ class Tokens(ByteTokenizer):
             "inkling": (["<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>",
                          "<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>", "<|end_message|>",
                          "<|content_model_end_sampling|>"], {"tokenizer.ggml.eos_token_id": 264}),
+            "mistral": (["<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                         "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
+                         "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"],
+                        {"tokenizer.ggml.bos_token_id": 256, "tokenizer.ggml.eos_token_id": 257}),
         }[call_format]
 
 
@@ -113,8 +120,8 @@ def reply(svc: Service, ids: list[int], thinking: bool) -> str:
     if not thinking:
         return call + end
     opened = bool(svc.think_open_ids) and ids[-len(svc.think_open_ids):] == svc.think_open_ids
-    think_open = {"glm": "<think>", "gemma": "<|channel>thought\n"}.get(svc.call_format, "")
-    think_end = "<channel|>" if svc.call_format == "gemma" else "</think>"
+    think_open = {"glm": "<think>", "gemma": "<|channel>thought\n", "mistral": "[THINK]"}.get(svc.call_format, "")
+    think_end = {"gemma": "<channel|>", "mistral": "[/THINK]"}.get(svc.call_format, "</think>")
     return ("" if opened else think_open) + "the user wants the weather" + think_end + call + end
 
 

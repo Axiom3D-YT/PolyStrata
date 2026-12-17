@@ -175,6 +175,31 @@ class ChatTemplate:
         tools = [{"name": f"strata_caps_call_{i}", "description": "strata_caps_description",
                   "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}
                  for i in range(2)]
+        history = [user, {"role": "assistant", "content": "strata_caps_answer",
+                          "reasoning_content": "strata_caps_reasoning"}, user]
+        if MISTRAL_TOOL_CALLS in self.source and MISTRAL_ARGS in self.source:
+            oa_tools = [{"type": "function", "function": t} for t in tools]
+            tool_prompt = render([user], oa_tools)
+
+            def mistral_calls(count):
+                calls = [{"id": f"strata_caps_id_{i}", "type": "function",
+                          "function": {"name": f"strata_caps_call_{i}",
+                                       "arguments": {"arg": f"strata_caps_arg_{i}"}}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": calls}]
+                replies = [f"strata_caps_result_{i}" for i in range(count)]
+                messages += [{"role": "tool", "content": reply, "tool_call_id": f"strata_caps_id_{i}"}
+                             for i, reply in enumerate(replies)] + [user]
+                prompt = render(messages, oa_tools)
+                return (all(f"{MISTRAL_TOOL_CALLS}strata_caps_call_{i}{MISTRAL_ARGS}" in prompt and
+                            f'"arg": "strata_caps_arg_{i}"' in prompt for i in range(count)) and
+                        all(reply in prompt for reply in replies))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description",
+                                                                     "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": mistral_calls(1),
+                    "supports_system_role": "strata_caps_system" in render(
+                        [{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": mistral_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, oa_tools)}
         tool_prompt = render([user], tools)
 
         def calls_supported(count):
@@ -196,8 +221,6 @@ class ChatTemplate:
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
                 and all(reply in prompt for reply in replies)
 
-        history = [user, {"role": "assistant", "content": "strata_caps_answer",
-                          "reasoning_content": "strata_caps_reasoning"}, user]
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
@@ -252,6 +275,11 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
+# Mistral 5 Nano (NemoChonk; the Tekken tokenizer's `tekken-num3` pre-tokenizer): its template accepts low, high
+# and max, and has no switch to turn thinking off.  "none" and "off" fall back to its lightest effort, low.
+_EFFORT_MISTRAL = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+                   "low": "low", "medium": "high", "high": "high",
+                   "xhigh": "max", "max": "max", "maximum": "max"}
 _FAMILY: str | None = None
 
 
@@ -272,6 +300,9 @@ def use_family(family: str | None) -> None:
     if family == "qwen4":
         EFFORT.update(_EFFORT_QWEN4)
         return
+    if family == "mistral":
+        EFFORT.update(_EFFORT_MISTRAL)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -280,11 +311,18 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
+        if _FAMILY == "mistral":
+            return {"reasoning_effort": "low"}
         return {"enable_thinking": False}
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
         return {"enable_thinking": False} if mode == "no_think" else {"reasoning_effort": mode}
+    if _FAMILY == "mistral":
+        key = str(value).strip().lower()
+        if key in EFFORT:
+            return {"reasoning_effort": EFFORT[key]}
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or max")
     if _FAMILY == "inkling":
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             n = float(value)
@@ -4341,10 +4379,211 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+MISTRAL_THINK_OPEN = "[THINK]"
+MISTRAL_THINK_END = "[/THINK]"
+MISTRAL_TOOL_CALLS = "[TOOL_CALLS]"
+MISTRAL_ARGS = "[ARGS]"
+
+
+def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
+    """How many characters at the end of `text` may start one of `tags` (which begin with '[')."""
+    if not text:
+        return 0
+    max_hold = max(len(t) for t in tags) - 1
+    for n in range(min(len(text), max_hold), 0, -1):
+        if any(t.startswith(text[-n:]) for t in tags):
+            return n
+    return 0
+
+
+def mistral_forced_call(force: str | None) -> str | None:
+    """forced_call()'s opening in Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form."""
+    if not force:
+        return None
+    if force == CALL_START + "\n":
+        return MISTRAL_TOOL_CALLS
+    if force.startswith(CALL_START + "\n" + FUNC_START):
+        name = force[len(CALL_START) + len("\n") + len(FUNC_START):].split(">", 1)[0]
+        return MISTRAL_TOOL_CALLS + name + MISTRAL_ARGS
+    if force.startswith(CALL_START + "\n<function="):
+        name = force[len(CALL_START) + len("\n<function="):].split(">", 1)[0]
+        return MISTRAL_TOOL_CALLS + name + MISTRAL_ARGS
+    return force
+
+
+class MistralOutputParser(OutputParser):
+    """The parser for Mistral 5 Nano (NemoChonk; tokenizer `tekken-num3`): reasoning in `[THINK]...[/THINK]` and
+    tool calls in the template's `[TOOL_CALLS]name[ARGS]{json}` form (several calls follow one another).  A call is a
+    call only for a tool the request declared, as in OutputParser; unknown or malformed text is kept as content."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 call_format: str = "mistral", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
+        self._mode = "content"
+        self._call_name = ""
+        self._call_raw = ""
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         plain_content=plain_content)
+        self.call_format = "mistral"
+        self.think_open, self.think_end = MISTRAL_THINK_OPEN, MISTRAL_THINK_END
+        self.opening = False
+        self._mode = "content"
+
+    @property
+    def state(self) -> str:
+        mode = getattr(self, "_mode", "content")
+        return "reasoning" if mode == "reasoning" else "call" if mode in ("name", "json") else "content"
+
+    @state.setter
+    def state(self, value: str) -> None:
+        self._state = value
+        if not hasattr(self, "_mode"):
+            self._mode = "content"
+
+    @property
+    def clean(self) -> bool:
+        return not self.buf
+
+    def feed(self, delta: str) -> list[Event]:
+        if delta:
+            self.buf += delta
+        return self._read(False)
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._read(True)
+
+    def _call_text(self) -> str:
+        return MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + self.buf
+
+    def _finish_call(self, value, raw: str, out: list[Event]) -> None:
+        name = self._call_name.strip()
+        resolved = self.aliases.get(name, name)
+        args = value
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                args = parsed
+        if not isinstance(args, dict) or not self._callable(resolved):
+            if self.schemas:
+                self.unread += 1
+                if len(self.unread_names) < 5:
+                    self.unread_names.append(name[:80])
+            out.append(Event("content", MISTRAL_TOOL_CALLS + name + MISTRAL_ARGS + raw))
+            return
+        call = ToolCall(resolved, args)
+        if self.stream_tools:
+            started = ToolCall(resolved, {})
+            call.id = started.id
+            out.append(Event("tool_start", call=started))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self.scall = None
+        self.lead = True
+
+    def _read(self, final: bool) -> list[Event]:
+        out: list[Event] = []
+        while True:
+            s = self.buf
+            if self._mode == "content":
+                if not s:
+                    break
+                hits = [(s.find(t), t) for t in (MISTRAL_THINK_OPEN, MISTRAL_TOOL_CALLS) if s.find(t) >= 0]
+                if not hits:
+                    hold = 0 if final else _mistral_held_tail(s, (MISTRAL_THINK_OPEN, MISTRAL_TOOL_CALLS))
+                    text = s[:len(s) - hold]
+                    if text:
+                        out.append(Event("content", text))
+                    self.buf = s[len(text):]
+                    if final:
+                        if self.buf:
+                            out.append(Event("content", self.buf))
+                            self.buf = ""
+                    break
+                at, tag = min(hits)
+                if at > 0:
+                    out.append(Event("content", s[:at]))
+                self.buf = s[at + len(tag):]
+                if tag == MISTRAL_THINK_OPEN:
+                    self._mode = "reasoning"
+                else:
+                    self._mode, self._call_name = "name", ""
+                    if self.stream_tools:
+                        self.scall = None
+                continue
+            if self._mode == "reasoning":
+                if not s:
+                    if final:
+                        self._mode = "content"
+                    break
+                at = s.find(MISTRAL_THINK_END)
+                if at < 0:
+                    hold = 0 if final else _mistral_held_tail(s, (MISTRAL_THINK_END,))
+                    text = s[:len(s) - hold]
+                    if text:
+                        out.append(Event("reasoning", text))
+                    self.buf = s[len(text):]
+                    if final:
+                        if self.buf:
+                            out.append(Event("reasoning", self.buf))
+                            self.buf = ""
+                        self._mode = "content"
+                    break
+                if at > 0:
+                    out.append(Event("reasoning", s[:at]))
+                self.buf = s[at + len(MISTRAL_THINK_END):]
+                self._mode = "content"
+                continue
+            if self._mode == "name":
+                at = s.find(MISTRAL_ARGS)
+                if at < 0:
+                    if final:
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + s))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                self._call_name = s[:at].strip()
+                self.buf = s[at + len(MISTRAL_ARGS):]
+                self._mode = "json"
+                continue
+            if self._mode == "json":
+                if not s:
+                    if final:
+                        out.append(Event("content", self._call_text()))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                stripped = s.lstrip()
+                ws = len(s) - len(stripped)
+                try:
+                    value, end = json.JSONDecoder().raw_decode(stripped)
+                except ValueError:
+                    if final:
+                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                        self.buf = ""
+                        self._mode = "content"
+                    break
+                raw = stripped[:end]
+                self.buf = stripped[end:]
+                self._finish_call(value, raw, out)
+                self._mode = "content"
+                continue
+        self.buf = self.buf if self._mode in ("name", "json", "reasoning") or self.buf else ""
+        return out
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
-    the JSON form gets JsonOutputParser; the XML form every PolyStrata model ships with, templates without tools, and forms nothing
-    here reads keep OutputParser (the same class as before this existed)."""
+    Mistral 5 Nano's `[TOOL_CALLS]name[ARGS]` form gets MistralOutputParser; the JSON form gets JsonOutputParser; the
+    XML form every PolyStrata model ships with, templates without tools, and forms nothing here reads keep OutputParser
+    (the same class as before this existed)."""
     from serve import toolformat
-    kind = toolformat.tool_format(source or "")
+    src = source or ""
+    if MISTRAL_TOOL_CALLS in src and MISTRAL_ARGS in src:
+        return MistralOutputParser
+    kind = toolformat.tool_format(src)
     return Hy4OutputParser if kind == "hy4" else JsonOutputParser if kind == "json" else OutputParser

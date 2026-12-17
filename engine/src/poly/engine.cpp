@@ -15,6 +15,9 @@
 
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "nemochonk.hpp"
+#endif
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
 #include "lfm2moe.hpp"
@@ -951,7 +954,7 @@ void drop_images() {
 template <class F> void expert_bytes(const Layer& L, int e0, int e1, F&& f) {
     const size_t n = (size_t) (e1 - e0);
     f(L.exp_gate + (size_t) e0 * L.gu_stride, n * L.gu_stride);
-    if (L.gu_stride == L.gu_bytes) f(L.exp_up + (size_t) e0 * L.u_stride, n * L.u_stride);
+    if (L.u_bytes > 0 && L.gu_stride == L.gu_bytes) f(L.exp_up + (size_t) e0 * L.u_stride, n * L.u_stride);
     f(L.exp_down + (size_t) e0 * L.d_bytes, n * L.d_bytes);
 }
 
@@ -5353,11 +5356,23 @@ void Engine::read_expert_weights(const Shards& g, int il, Layer& L) const {
                                      std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
         return *t;
     };
-    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, n_embd_);
+    const int64_t ee = L.exp_embd > 0 ? L.exp_embd : n_embd_;
+    const TensorInfo& td = exps("ffn_down_exps.weight", n_ff_exp_, ee);
     L.d_type = td.type;
     L.d_bytes = g.payload(td) / (size_t) n_expert_;
     L.exp_down = g.data(td);
-    if (tensor_in(g, il, "ffn_gate_up_exps.weight")) {
+    if (L.ungated) {
+        // Ungated FFN: ffn_up_exps is the only operand before ffn_down_exps.  Treat it as the layer's "gate" span with
+        // zero up bytes, so the generic slot cache/sizing copies up+down exactly.
+        const TensorInfo& tu = exps("ffn_up_exps.weight", ee, n_ff_exp_);
+        L.gu_type = tu.type;
+        L.gu_stride = L.gu_bytes = g.payload(tu) / (size_t) n_expert_;
+        L.exp_gate = g.data(tu);
+        L.exp_up = L.exp_gate;
+        L.u_type = tu.type;
+        L.u_bytes = 0;
+        L.u_stride = L.gu_bytes;
+    } else if (tensor_in(g, il, "ffn_gate_up_exps.weight")) {
         const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
         L.gu_type = gu.type;
         L.gu_stride = g.payload(gu) / (size_t) n_expert_;
@@ -5394,7 +5409,8 @@ void Engine::load_moe(int il, bool shared) {
     L.gate_inp = upload(tensor(il, "ffn_gate_inp.weight"), blk(il, "ffn_gate_inp.weight"), n_embd_, n_expert_,
                         router_bf16() ? kExactBF16 : kAnyMat);
     if (shared) {
-        L.sh_gate = mat("ffn_gate_shexp.weight", n_embd_, n_ff_shexp_);
+        if (tensor(il, "ffn_gate_shexp.weight"))
+            L.sh_gate = mat("ffn_gate_shexp.weight", n_embd_, n_ff_shexp_);
         L.sh_up = mat("ffn_up_shexp.weight", n_embd_, n_ff_shexp_);
         L.sh_down = mat("ffn_down_shexp.weight", n_ff_shexp_, n_embd_);
     }
@@ -5433,8 +5449,9 @@ void Engine::load_moe(int il, bool shared) {
     }
     one("ffn_down_exps.scale", L.d_type, L.s_down, L.h_s_down);
     std::string err;
-    if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err) ||
-        !cpu_expert_types_ok((int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
+    const int ewidth = L.exp_embd > 0 ? L.exp_embd : n_embd_;
+    if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, ewidth, n_ff_exp_, err) ||
+        !cpu_expert_types_ok((int) L.u_type, (int) L.d_type, ewidth, n_ff_exp_, err))
         throw std::runtime_error(blk(il, "ffn_*_exps.weight: ") + err);
     L.slot.assign((size_t) n_expert_, nullptr);
     ++n_moe_;
@@ -5677,6 +5694,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (name == "nemochonk") return std::make_unique<Nemochonk>();
+#endif
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
@@ -11451,7 +11471,7 @@ void Engine::alloc() {
     size_t one_expert = 0;
     for (int il = 0; il < n_layer_; ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe) continue;
+        if (!L.moe || custom_moe_in_head()) continue;
         // a mixed layer multiplies gate and up apart (moe_rows()), each a matrix of n_ff rows
         const bool gu_fits = L.mixed() ? Mmq::fits((int) L.gu_type, n_ff_exp_, n_embd_) &&
                                              Mmq::fits((int) L.u_type, n_ff_exp_, n_embd_)

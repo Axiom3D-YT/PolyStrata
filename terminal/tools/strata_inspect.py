@@ -39,6 +39,7 @@ PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}         # model families PolySt
 # (setup.py's POLY_GGUF_ARCHS lists the arch set; keep these values byte-identical to those titles so
 # resolve_custom_gguf can map a "family" verdict back to --family/--model)
 POLY_ARCHS = {"gemma4": "Gemma 4 26B-A4B", "glm5-next": "GLM 5.3 Flash", "glm5next": "GLM 5.3 Flash",
+              "nemochonk": "Mistral 5 Nano (NemoChonk)",
               "deepseek4": "DeepSeek V4 Flash", "lfm2moe": "LFM2.5-24B-A2B", "flint": "Flint 40B-A2.5B",
               "inkling2_loop": "Inkling 2 Mini", "inkling2": "Inkling 2 Mini"}
 # Qwen4-35B-A3B on strata-poly (distinguished from Qwen3.8-Flash-Next by embedding_length=2048, 40-41 blocks)

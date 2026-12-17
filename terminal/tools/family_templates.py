@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import os
+import pathlib
 import struct
 import subprocess
 import sys
@@ -110,6 +111,9 @@ def main():
         # the pack's pre-tokenizer, as tools/strata_tokenizer.py names it (Gemma 4's file has a tokenizer model and no pre)
         pre = ST.MODELS.get(kv.get("tokenizer.ggml.model")) or kv.get("tokenizer.ggml.pre", "qwen35")
         template, source = kv.get("tokenizer.chat_template"), f"{owner}@{rev} {path}"
+        if d.get("local_template") and (template is None or "[AVAILABLE_TOOLS]" not in template or "[TOOL_CALLS]" not in template):
+            template = pathlib.Path(d["local_template"]).read_text(encoding="utf-8")
+            source = f"{source} + local {d['local_template']}"
         if template is None and d.get("template"):
             name, size, sha = d["template"]
             raw = get(END + d["template_hf"].split("huggingface.co", 1)[1] + name)
