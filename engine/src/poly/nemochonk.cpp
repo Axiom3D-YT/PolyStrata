@@ -629,7 +629,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const int e = ids[(size_t) t * n_used_ + k];
             const float w = ws[(size_t) t * n_used_ + k];
             if (e < 0 || e >= n_expert_ || w == 0.f) continue;
+            const size_t ui = (size_t) il * (size_t) n_expert_ + (size_t) e;
+            if (ui < use_.size()) ++use_[ui];
             if (L.slot[(size_t) e]) {
+                ++stats_.gpu_experts;
                 const uint8_t* up = L.slot[(size_t) e];
                 const uint8_t* down = up + L.gu2();
                 kernels::native_quantize_q8_1(latent_in_ + (size_t) t * latent_, xq_lat_, latent_, 1, st_);
@@ -639,6 +642,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 kernels::native_mmvq(kTypeMXFP4, down, xq_hid_, expert_out_, n_ff_expert_, latent_, 1, st_);
                 axpy(expert_out_, w, latent_out_ + (size_t) t * latent_, latent_, true, st_);
             } else {
+                ++stats_.cpu_experts;
                 cpu_ids.push_back(e);
                 cpu_rows.push_back(t);
                 cpu_w.push_back(w);

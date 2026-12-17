@@ -23,7 +23,7 @@ a second machine, a Windows laptop whose card has 8 GB.
 | DeepSeek V4 Flash | `deepseek4` | `strata-poly` | Unsloth UD-IQ2_XXS, three files, 90.9 GB | repeats only: its draft model is not run yet |
 | LFM2.5-24B-A2B | `lfm2moe` | `strata-poly` | Unsloth UD-Q4_K_XL, UD-Q3_K_XL, UD-Q6_K_XL and Q8_0, Liquid AI QAD-Q4_0, 10.9 to 25.5 GB | repeats only: there is no draft model |
 | Flint 40B-A2.5B | `flint` | `strata-poly` | Unsloth UD-Q4_K_XL, UD-Q3_K_XL, UD-Q6_K_XL and Q8_0, 18.5 to 42.3 GB | repeats only: there is no draft model |
-| Mistral 5 Nano (NemoChonk) (experimental) | `nemochonk` | `strata-poly` | AtomicChat MXFP4_MOE, two files, 53.4 GB (synthetic fixture only so far; [NEMOCHONK.md](NEMOCHONK.md)) | repeats only: there is no draft model |
+| Mistral 5 Nano (NemoChonk) (experimental) | `nemochonk` | `strata-poly` | AtomicChat MXFP4_MOE, two files, 53.4 GB (run on an RX 9070 XT 16 GB; [NEMOCHONK.md](NEMOCHONK.md)) | repeats only: there is no draft model |
 | Kolibri 1 | `kolibri1` | `strata-poly` | Hob-forge Q4_K_M, Q2_K and Q3_K_M, 28.6 to 47.5 GB | repeats only: there is no draft model |
 | Clover-35B-A3B-Preview | `clover_moe` | `strata-poly` | maternion Q3_K_M and Q4_K_M, IsValorum APEX-I-NanoPlus, 12.6 to 21.2 GB | repeats only: its own block guesses are off ([below](#clover-35b-a3b-preview)) |
 | Inkling 2 Mini (experimental) | `inkling2_loop` | `strata-poly` | Unsloth UD-Q4_K_XL, UD-Q3_K_XL, UD-Q2_K_XL and ISTA-DASLab GSQ-RCO IQ3_S, 9.1 to 17.6 GB | DSpark draft model, 0.4 GB ([below](#inkling-2-mini-one-card)) |

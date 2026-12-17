@@ -2,7 +2,8 @@
 
 **Status: experimental.** The `strata-poly` engine has an implementation for text-only Mistral 5 Nano (NemoChonk
 95B-A7B Preview, GGUF architecture `nemochonk`) and reads the `MXFP4_MOE` files. It has been checked on a tiny
-synthetic fixture, not yet on the real 53.4 GB model. Keep this page in step with what has actually been run.
+synthetic fixture and on the real 53.4 GB AtomicChat file on an RX 9070 XT 16 GB. Keep this page in step with what
+has actually been run.
 
 ## What the model is
 
@@ -51,5 +52,12 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   `tekken-num3` metadata) matches a NumPy reference of the model graph to a correlation above 0.999.
 - Prompt and one-token-at-a-time decode give the same logits; all experts in VRAM, none in VRAM and a mixed
   cached/CPU split agree bit for bit on the fixture.
+- The real 53.4 GB AtomicChat file (two `MXFP4_MOE` shards) ran on Linux on an RX 9070 XT 16 GB, Ryzen 9 9950X3D
+  and 60 GiB RAM with ROCm 7.10.0a20251120: it loaded in 2.5-4.8 s, with 2,981 of 14,336 routed experts in VRAM
+  (9.3 GiB) at 64K context and 2,469 (7.7 GiB) at 200K. Short OpenAI chat requests with reasoning, streaming, a tool
+  call and a tool-result round trip answered correctly. After the first prompt warmed the file cache, a 90-token
+  prompt was read in 2.79 s (32.2 tokens/s) and 39 tokens generated in 1.71 s (22.8 tokens/s); a 96-token
+  tool-result prompt read in 1.58 s (60.8 tokens/s) and generated 48 tokens at 23.0 tokens/s. The first prompt of a
+  start (22 tokens) took 6.69 s to read and generated 25 tokens at 11.3 tokens/s.
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
-- Not yet run: the real 53.4 GB model, prompt prefill speed, long contexts, Windows, macOS and multi-GPU.
+- Not yet run: prompts long enough to exercise most of 64K or 200K context, Windows, macOS, multi-GPU and CUDA.

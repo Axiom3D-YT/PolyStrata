@@ -90,6 +90,7 @@
 #include "strata/platform/cpu_relax.hpp"
 #include <exception>
 #include <filesystem>
+#include <initializer_list>
 #include <new>
 #include <numeric>
 #include <stdexcept>
@@ -124,6 +125,18 @@
 
 namespace strata::poly {
 namespace {
+
+// Some GGUF writers store every tensor with four dimensions and pad the unused ones with 1 (AtomicChat's
+// NemoChonk file does): compare the leading dimensions and allow trailing 1s.
+inline bool shape_is(const TensorInfo& t, std::initializer_list<int64_t> dims) {
+    if (t.shape.size() < dims.size()) return false;
+    size_t i = 0;
+    for (int64_t d : dims)
+        if ((int64_t) t.shape[i++] != d) return false;
+    for (; i < t.shape.size(); ++i)
+        if (t.shape[i] != 1) return false;
+    return true;
+}
 
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #define STRATA_POLY_VRAM_NVML 1
@@ -5321,7 +5334,7 @@ void Engine::load_shape() {
     // a file without the key has as many tokens as its token table
     const MetaValue* vocab = meta_in(*gg_, "vocab_size");
     const TensorInfo* te = gg_->find("token_embd.weight");
-    n_vocab_ = vocab ? (int) vocab->u : te && te->shape.size() == 2 ? (int) te->shape[1] : 0;
+    n_vocab_ = vocab ? (int) vocab->u : te && te->shape.size() >= 2 ? (int) te->shape[1] : 0;
     rms_eps_ = shape_f("attention.layer_norm_rms_epsilon");
     n_expert_ = shape_i("expert_count");
     n_used_ = shape_i("expert_used_count");
@@ -5338,8 +5351,7 @@ void Engine::load_shape() {
     // a block from another file must be this model's: a pruned model's has fewer experts to choose among
     if (block_ && block_ != gg_.get()) {
         const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
-        if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
-            (int64_t) gate->shape[1] != n_expert_)
+        if (!gate || !shape_is(*gate, {n_embd_, n_expert_}))
             throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's router is " +
                                      (gate ? shape_of(*gate) : std::string("missing")) + ", the model's layers have [" +
                                      std::to_string(n_embd_) + ", " + std::to_string(n_expert_) + "]");
@@ -5350,8 +5362,7 @@ void Engine::read_expert_weights(const Shards& g, int il, Layer& L) const {
     auto exps = [&](const char* n, int64_t n_in, int64_t rows) -> const TensorInfo& {
         const TensorInfo* t = tensor_in(g, il, n);
         if (!t) throw std::runtime_error("the GGUF has no tensor " + blk(il, n));
-        if (t->shape.size() != 3 || (int64_t) t->shape[0] != n_in || (int64_t) t->shape[1] != rows ||
-            (int64_t) t->shape[2] != n_expert_)
+        if (!shape_is(*t, {n_in, rows, n_expert_}))
             throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected [" + std::to_string(n_in) + ", " +
                                      std::to_string(rows) + ", " + std::to_string(n_expert_) + "]");
         return *t;
@@ -10576,7 +10587,7 @@ void Engine::load(const Options& o) {
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
-    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
+    if (!te || !shape_is(*te, {n_embd_, n_vocab_}) ||
         type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
         (te->type != kTypeF32 && !type_converts(te->type)))
         throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +
