@@ -1,6 +1,7 @@
 // src/poly/nemochonk.cpp - Mistral 5 Nano (NemoChonk 95B-A7B) on strata-poly.
 #include "nemochonk.hpp"
 
+#include "cpu_experts.hpp"
 #include "nemochonk_kernels.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -617,6 +618,44 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
               ws.data() + (size_t) t * n_used_, tmp.data());
 
     lin(B.latent_down, shortcut_, latent_in_, n);
+
+    if (n >= 64) {
+        // Prompt batch: group all tokens' uncached experts by expert on the CPU, so each expert's weights are read
+        // once for all its uses instead of once per token.
+        const size_t nl = (size_t) n * (size_t) latent_;
+        std::vector<float> lin_h(nl), lat_h(nl, 0.f);
+        ck(cudaMemcpyAsync(lin_h.data(), latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
+        ck(cudaStreamSynchronize(cs(st_)), "latent input");
+        std::vector<CpuExpert> ce;
+        ce.reserve((size_t) n * (size_t) n_used_);
+        for (int t = 0; t < n; ++t) {
+            for (int k = 0; k < n_used_; ++k) {
+                const int e = ids[(size_t) t * n_used_ + k];
+                const float w = ws[(size_t) t * n_used_ + k];
+                if (e < 0 || e >= n_expert_ || w == 0.f) continue;
+                const size_t ui = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                if (ui < use_.size()) ++use_[ui];
+                ++stats_.cpu_experts;
+                CpuExpert c{};
+                c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
+                c.down = L.exp_down + (size_t) e * L.d_bytes;
+                c.weight = w;
+                c.row = t;
+                ce.push_back(c);
+            }
+        }
+        if (!ce.empty())
+            strata::poly::cpu_experts(*workers_, ce.data(), (int) ce.size(), n, (int) L.gu_type, (int) L.u_type,
+                                      (int) L.d_type, latent_, n_ff_expert_, lin_h.data(), 16.0f, false, lat_h.data(),
+                                      nullptr, nullptr, nullptr, 0.f, 0.f, true);
+        ck(cudaMemcpyAsync(latent_out_, lat_h.data(), nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "latent out");
+        ck(cudaStreamSynchronize(cs(st_)), "latent out");
+        rms_norm(latent_out_, fp(B.routed_norm), latent_out_, latent_, n, rms_eps_, st_);
+        lin(B.latent_up, latent_out_, h_, n);
+        axpy(h_, 1.0f, fo_, n * n_embd_, true, st_);
+        return;
+    }
+
     ck(cudaMemsetAsync(latent_out_, 0, (size_t) n * (size_t) latent_ * sizeof(float), cs(st_)), "latent out");
 
     std::vector<int> cpu_ids, cpu_rows;

@@ -8942,6 +8942,8 @@ class Service:
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
             return ["none", "low", "medium", "high", "xhigh"]   # (medium is written as high: _render)
+        if self.call_format == "mistral":
+            return ["low", "medium", "high", "max"]             # (medium is written as high: _render)
         return None
 
     def effective_effort_position(self) -> str:
@@ -8986,6 +8988,19 @@ class Service:
                     default_effort = "none"
                 elif low == "medium":
                     default_effort = "high"
+                else:
+                    default_effort = low
+        elif self.call_format == "mistral":
+            if raw_default in (None, ""):
+                default_effort = "high"
+            else:
+                low = str(raw_default).strip().lower()
+                if low in ("off", "none", "minimal", "low"):
+                    default_effort = "low"
+                elif low in ("high", "medium"):
+                    default_effort = "high"
+                elif low in ("xhigh", "max", "maximum"):
+                    default_effort = "max"
                 else:
                     default_effort = low
         elif is_bundled_q38:
@@ -17333,7 +17348,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
-                       else "qwen4" if svc.qwen4 else None)
+                       else "qwen4" if svc.qwen4 else "mistral" if svc.call_format == "mistral" else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         requested = cfg.get("parallel")

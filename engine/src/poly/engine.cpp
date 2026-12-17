@@ -11482,7 +11482,11 @@ void Engine::alloc() {
     size_t one_expert = 0;
     for (int il = 0; il < n_layer_; ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe || custom_moe_in_head()) continue;
+        if (!L.moe) continue;
+        if (custom_moe_in_head()) {   // the architecture runs its experts; only lin()'s prompt products take mmq_
+            if (opt_.gpu_experts && rows_ >= kStageRows) tiles = true;
+            continue;
+        }
         // a mixed layer multiplies gate and up apart (moe_rows()), each a matrix of n_ff rows
         const bool gu_fits = L.mixed() ? Mmq::fits((int) L.gu_type, n_ff_exp_, n_embd_) &&
                                              Mmq::fits((int) L.u_type, n_ff_exp_, n_embd_)
@@ -11618,9 +11622,12 @@ void Engine::alloc() {
         prompt_lends_ = lends;
         prompt_mixed_tiles_ = mixed_tiles;
         prompt_q_max_ = q_max;
-        const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
-                                rr * n_embd_ * sizeof(float), rr * sizeof(float),
-                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+        const bool custom_moe = custom_moe_in_head();
+        const size_t rr_buf = custom_moe ? 0 : rr;   // the base MoE prompt buffers are unused by custom_moe_in_head()
+        const size_t sizes[] = {rr_buf * 2 * n_ff_exp_ * sizeof(float), rr_buf * n_ff_exp_ * sizeof(float),
+                                rr_buf * n_embd_ * sizeof(float), rr * sizeof(float),
+                                custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_embd_),
+                                custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
                                 mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
                                 two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
         size_t at[10], total = 0;

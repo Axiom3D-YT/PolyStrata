@@ -569,7 +569,7 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
-                 float situ_beta, float situ_lb) {
+                 float situ_beta, float situ_lb, bool ungated_sqrelu) {
     const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
@@ -582,14 +582,14 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     bool any_lut_gu = false, any_lut_d = false, any_raw_gu = false, any_raw_d = false;
     int lut_g_grp = 0, lut_u_grp = 0, lut_d_grp = 0;
     for (int i = 0; i < n; ++i) {
-        if (experts[i].tmac_gate && experts[i].tmac_up) {
+        if (!ungated_sqrelu && experts[i].tmac_gate && experts[i].tmac_up) {
             any_lut_gu = true;
             lut_g_grp = experts[i].tmac_gu_fmt.group_size;
             lut_u_grp = experts[i].tmac_u_fmt.group_size;
         } else {
             any_raw_gu = true;
         }
-        if (experts[i].tmac_down) {
+        if (!ungated_sqrelu && experts[i].tmac_down) {
             any_lut_d = true;
             lut_d_grp = experts[i].tmac_d_fmt.group_size;
         } else {
@@ -713,7 +713,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
         const CpuExpert& e = experts[byp[i0]];
         const int r0 = (t % gu_tasks) * per, r1 = std::min(n_ff, r0 + per);
-        if (e.tmac_gate && e.tmac_up) {
+        if (!ungated_sqrelu && e.tmac_gate && e.tmac_up) {
             const size_t g_tile_b = Q::tmac_tile_bytes(n_embd, e.tmac_gu_fmt);
             const size_t u_tile_b = Q::tmac_tile_bytes(n_embd, e.tmac_u_fmt);
             const size_t u_blk_step = own_lut_u ? x_blk_u : x_blk_g;
@@ -775,10 +775,12 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
                     aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
                 }
-                for (int q = 0; q < span;) {
-                    const int nr = q + 4 <= span ? 4 : 1;
-                    products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as);
-                    q += nr;
+                if (!ungated_sqrelu) {
+                    for (int q = 0; q < span;) {
+                        const int nr = q + 4 <= span ? 4 : 1;
+                        products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as);
+                        q += nr;
+                    }
                 }
                 for (int q = 0; q < span;) {
                     const int nr = q + 4 <= span ? 4 : 1;
@@ -788,7 +790,14 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 for (int k = 0; k < m; ++k, ++i) {
                     const int j = byp[i];
                     float* dst = hp + (size_t) j * n_ff + r0;
-                    if (situ_beta > 0.f) {
+                    if (ungated_sqrelu) {
+                        for (int q = 0; q < span; ++q) {
+                            const float s = us_tile[q][k] * e.up_scale;
+                            const float t = std::tanh(s / limit);
+                            const float z = t > 0.f ? t * limit : 0.f;
+                            dst[q] = z * z;
+                        }
+                    } else if (situ_beta > 0.f) {
                         if (situ_lb > 0.f) {
                             for (int q = 0; q < span; ++q) {
                                 const float g = gs_tile[q][k] * e.gate_scale;
@@ -822,7 +831,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (leftp[u].fetch_sub(1, std::memory_order_acq_rel) == 1)
             for (int i = i0; i < i1; ++i) {
                 const int j = byp[i];
-                if (e.tmac_down) {
+                if (!ungated_sqrelu && e.tmac_down) {
                     Q::tmac_build_lut(hp + (size_t) j * n_ff, n_ff, e.tmac_d_fmt.group_size,
                                       hlutp + (size_t) j * h_lut_b, hlscp + (size_t) j * h_blk_d,
                                       hlxsp + (size_t) j * h_blk_d, tmac_isa);
