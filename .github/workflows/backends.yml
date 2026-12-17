@@ -46,6 +46,17 @@ on:
       - tools/packaging/build_hip_linux.sh
       - tools/packaging/build_sycl_linux.sh
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact PolyStrata source commit to compile in HIP/SYCL jobs
+        required: true
+        type: string
+      backends:
+        description: Backend selection for this dispatch
+        required: true
+        type: choice
+        options: [all, hip-sycl, cuda, hip, sycl, metal]
+        default: all
 
 permissions:
   contents: read
@@ -62,7 +73,7 @@ env:
 jobs:
   cuda:
     name: CUDA ${{ matrix.cuda }}
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'workflow_dispatch' || inputs.backends == 'all' || inputs.backends == 'cuda') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container: nvidia/cuda:${{ matrix.image }}
@@ -101,7 +112,7 @@ jobs:
 
   hip:
     name: HIP ROCm 7.2
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'workflow_dispatch' || inputs.backends == 'all' || inputs.backends == 'hip' || inputs.backends == 'hip-sycl') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container: rocm/dev-ubuntu-24.04:7.2.4-complete
@@ -114,6 +125,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || github.sha }}
       - uses: actions/cache@v4
         with:
           path: .ccache
@@ -124,15 +136,18 @@ jobs:
           /opt/rocm/llvm/bin/clang++ --version | head -1
           cmake -S engine --preset hip-compile -B build \
             -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_PREFIX_PATH=/opt/rocm \
+            -DSTRATA_BUILD_POLY=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
       - name: Build strata
         run: cmake --build build --target strata -j "$(nproc)"
+      - name: Build strata-poly
+        run: cmake --build build --target strata-poly -j "$(nproc)" --verbose
       - name: Cache statistics
         run: ccache -s | head -8
 
   sycl:
     # The engine needs oneAPI 2026.1 or newer (engine/sycl/include/dpct/util.hpp uses the entangle and chunked_partition extensions, which the
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'workflow_dispatch' || inputs.backends == 'all' || inputs.backends == 'sycl' || inputs.backends == 'hip-sycl') }}
     # 2025.3.2 compiler does not have: it stops at "no member named 'entangle'"; the intel/oneapi-basekit images end at 2025.3), so the
     # compiler comes from Intel's apt repository at a pinned version.
     name: SYCL oneAPI 2026.1
@@ -152,6 +167,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha || github.sha }}
       - uses: actions/cache@v4
         with:
           path: .ccache
@@ -172,13 +188,13 @@ jobs:
           . /opt/intel/oneapi/setvars.sh --force >/dev/null
           cmake -S engine/sycl -B build-poly -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
             -DSTRATA_SYCL_POLY=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build-poly -j "$(nproc)"
+          cmake --build build-poly --target strata-poly -j "$(nproc)" --verbose
       - name: Cache statistics
         run: ccache -s | head -8
 
   metal:
     name: Metal strata
-    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends')) }}
+    if: ${{ (github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-backends') && (github.event.action != 'labeled' || github.event.label.name == 'run-backends'))) && (github.event_name != 'workflow_dispatch' || inputs.backends == 'all' || inputs.backends == 'metal') }}
     # the macOS 26 SDK: engine/metal/src/mtl_rt.mm names MTLGPUFamilyMetal4 behind @available (a run-time check); the names must be in the SDK
     runs-on: macos-26
     timeout-minutes: 60
