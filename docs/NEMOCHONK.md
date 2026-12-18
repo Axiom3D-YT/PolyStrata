@@ -1,6 +1,6 @@
 # Mistral 5 Nano (NemoChonk)
 
-**Status: experimental.** The `strata-poly` engine has an implementation for text-only Mistral 5 Nano (NemoChonk
+**Status: experimental.** The `strata-poly` engine has a text-only implementation for Mistral 5 Nano (NemoChonk
 95B-A7B Preview, GGUF architecture `nemochonk`) and reads the `MXFP4_MOE` files. It has been checked on a tiny
 synthetic fixture and on the real 53.4 GB AtomicChat file on an RX 9070 XT 16 GB. Keep this page in step with what
 has actually been run.
@@ -30,34 +30,59 @@ chat template because AtomicChat's GGUF carries a shorter template without tools
 
 `./setup.sh --family nemochonk --model MXFP4_MOE` downloads AtomicChat's two MXFP4_MOE shards (53.4 GB), prepares the
 tokenizer and writes `strata-nemochonk-mxfp4_moe.json` and its start script. Only that quantization is supported for
-now. Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--context` overrides it. 64K takes about
-0.8 GB of attention-cache VRAM in fp16; 200K takes about 2.4 GB.
+now. Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--max-context` overrides it. 64K takes about
+0.8 GB of attention-cache VRAM in fp16; 200K takes about 2.4 GB. A 256K context (`--max-context 262144`) has also
+been run on the 16 GB card below.
 
 On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny fixture ran on an RX 9070 XT
 (`gfx1201`) with ROCm.
+
+## How it runs
+
+- The 32 GDP layers, 8 sparse-attention layers, three-stream hyper-connections and latent shortcut MoE are native
+  `strata-poly` code (`engine/src/poly/nemochonk*.{cpp,cu,hpp}`). Attention is sparse: the lightning indexer picks
+  the top 2,048 keys per query.
+- Routed experts live in the shared expert cache. Experts resident in VRAM run through `native_mmvq` /
+  `native_mmvq_slots`; uncached experts run on the CPU with Strata's MXFP4/Q8_0 quant kernels. On AVX-512 CPUs,
+  `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations for prompt batching.
+- During prompt prefill, uncached experts used enough times are streamed through a 512 MiB device staging ring and
+  reused across prompt calls, so the prompt path is not limited to one-token CPU expert calls. `STRATA_NEMO_STREAM=0`
+  turns streaming off; `STRATA_NEMO_STAGE_MB` changes the ring size and `STRATA_NEMO_STREAM_MIN_USES` the reuse
+  threshold.
+- A decode step batches the GDP and attention Q8_0 projections, fuses the GDP convolution, L2 norm, gate norm and
+  squared-ReLU quantization, and fuses the MoE weighted sum, routed norm, latent projection and hyper-connection
+  write. The shortcut MoE router and latent projection are queued before the mixer so CPU experts overlap with the
+  card's mixer and shared expert.
+- `STRATA_POLY_CPU_X2=0`, `STRATA_CPU_PROFILE=1`, `STRATA_NEMO_DECODE_STATS=1` and `STRATA_NEMO_PROFILE=1` (or `2`
+  for host timings only) are profiling/debug switches used while tuning this path.
 
 ## Limits of this build
 
 - Text only. No image tower, no MTP draft block, no snapshots and no repeated-text window (`--window 1`).
 - One sequence and one card: `--batch`, `--layer-split` and `--draft-model` are refused.
 - Only `MXFP4_MOE` experts and the current dense tensor types are checked. Other NemoChonk quantizations are refused.
-- Experts in VRAM use the GPU MXFP4 kernel (`native_mmvq`); experts outside VRAM use the CPU MXFP4 dot path.
-  Prompts are read one token's experts at a time, so long prompts are expected to be slow until a batched path is
-  added.
 - `--kv` formats other than fp16 (the default) are not implemented.
+- The AVX-512 MXFP4 CPU kernels are selected at runtime when the CPU has AVX-512 F/DQ/BW/VL + VNNI; other CPUs use
+  the generic CPU expert path and have not been benchmarked.
 
 ## What has been tested
 
 - A tiny synthetic NemoChonk GGUF (4 layers covering GDP dense, GDP MoE, attention MoE and mixer-only blocks, with
-  `tekken-num3` metadata) matches a NumPy reference of the model graph to a correlation above 0.999.
-- Prompt and one-token-at-a-time decode give the same logits; all experts in VRAM, none in VRAM and a mixed
-  cached/CPU split agree bit for bit on the fixture.
+  `tekken-num3` metadata) matches a NumPy reference of the model graph to a correlation above 0.999. Prompt and
+  one-token-at-a-time decode give the same logits; all experts in VRAM, none in VRAM and a mixed cached/CPU split
+  agree bit for bit on the fixture.
+- `poly_cpu_x4_test` checks the MXFP4 AVX-512 kernels bit for bit against the one-row kernel: 0 differing values of
+  7,296 for odd block counts and precomputed scales, and 0 of 21,760 for both two-row prepared kernels across row
+  counts 1..16.
 - The real 53.4 GB AtomicChat file (two `MXFP4_MOE` shards) ran on Linux on an RX 9070 XT 16 GB, Ryzen 9 9950X3D
-  and 60 GiB RAM with ROCm 7.10.0a20251120: it loaded in 2.5-4.8 s, with 2,981 of 14,336 routed experts in VRAM
-  (9.3 GiB) at 64K context and 2,469 (7.7 GiB) at 200K. Short OpenAI chat requests with reasoning, streaming, a tool
-  call and a tool-result round trip answered correctly. After the first prompt warmed the file cache, a 90-token
-  prompt was read in 2.79 s (32.2 tokens/s) and 39 tokens generated in 1.71 s (22.8 tokens/s); a 96-token
-  tool-result prompt read in 1.58 s (60.8 tokens/s) and generated 48 tokens at 23.0 tokens/s. The first prompt of a
-  start (22 tokens) took 6.69 s to read and generated 25 tokens at 11.3 tokens/s.
+  and 60 GiB RAM with ROCm, `--threads 16`, one server slot:
+  - 16,530-token prompt: 14,072 ms (**1,174.6 tokens/s** prefill).
+  - 94,665-token prompt: 101,822 ms (**929.7 tokens/s** prefill), 365 tokens generated in 6,751 ms (**54.1 tokens/s**
+    decode) at 128K context.
+  - 116,229-token prompt at 256K context (`--max-context 262144 --kv-whole`): 139,752 ms (**831.7 tokens/s**
+    prefill), 327 tokens generated in 6,109 ms (**53.5 tokens/s** decode). The expert cache held 2,273 of 14,336
+    routed experts (7.08 GiB) with 251 MiB of VRAM free after the prompt.
+- Greedy 16-token outputs of the previous engine binary and the optimized build match on the real model; short
+  OpenAI chat requests with reasoning, streaming, a tool call and a tool-result round trip answered correctly.
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
-- Not yet run: prompts long enough to exercise most of 64K or 200K context, Windows, macOS, multi-GPU and CUDA.
+- Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.
