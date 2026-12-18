@@ -65,34 +65,4 @@ void dot_ref(Type w, int n, float* s, const void* wrow, const void* act);
 using DotRowsFn = void (*)(int n, int rows, float* s, const void* w, const void* const* a);
 DotRowsFn dot_rows_kernel(Type w, Arith a) noexcept;
 
-/// Like DotRowsFn, with the activation rows' already-converted block scales: `dy[r]` holds n / block-size floats
-/// (the activation blocks' half scales converted to float), so the weight row is decoded once and each activation's
-/// scale is loaded instead of converted per weight row.  Same bits as DotRowsFn when dy is the exact conversion.
-using DotRowsScalesFn = void (*)(int n, int rows, float* s, const void* w, const void* const* a,
-                                  const float* const* dy);
-DotRowsScalesFn dot_rows_scales_kernel(Type w, Arith a) noexcept;
-
-/// Two consecutive weight rows (row_bytes apart) against several activation rows at once, with the activations'
-/// packed codes, float block scales and +12 bias seeds precomputed once: s0[k] = row 0 . activation k, s1[k] =
-/// row 1 . activation k, each the bits of dot_kernel's product.  MXFP4 / Q8_0 only.
-using DotX2RowsPrepFn = void (*)(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
-                                  const void* const* qpack, const float* const* dy, const void* const* seeds);
-DotX2RowsPrepFn dot_x2_rows_prep_kernel(Type w, Arith a) noexcept;
-
-/// Build the per-activation packed codes (n/32*32 bytes a row), float block scales (n/32 floats) and +12 bias
-/// seeds (n/32*32 bytes a row) for a Q8_0 activation row from its block_q8_0 rows.  MXFP4 prep.
-using Mxfp4PrepFn = void (*)(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy,
-                             void* const* seeds);
-Mxfp4PrepFn mxfp4_q8_0_prep_kernel(Arith a) noexcept;
-
-/// Like DotX2RowsPrepFn but with the sign trick instead of +12 bias seeds: only packed codes and float scales are
-/// needed, halving the activation footprint so K = 4096 stays in L1.  Same bits as dot_kernel's product.
-using DotX2RowsSignFn = void (*)(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
-                                  const void* const* qpack, const float* const* dy);
-DotX2RowsSignFn dot_x2_rows_sign_kernel(Type w, Arith a) noexcept;
-
-/// Build only the per-activation packed codes and float block scales for a Q8_0 activation row (no bias seeds).
-using Mxfp4PrepSignFn = void (*)(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy);
-Mxfp4PrepSignFn mxfp4_q8_0_prep_sign_kernel(Arith a) noexcept;
-
 }  // namespace strata::quant

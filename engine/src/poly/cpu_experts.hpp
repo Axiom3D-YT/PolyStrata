@@ -137,8 +137,26 @@ CpuDotX4 cpu_dot_x4(int type);
 
 /// The several-activation-rows dot selected for CPU experts, including PolyStrata's own kernels.
 quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept;
-/// The same with precomputed float activation block scales, where the quant layer has one.
-quant::DotRowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept;
+
+/// PolyStrata's MXFP4 AVX-512 expert kernels (cpu_mxfp4_avx512.cpp); null on other CPU ISAs.
+using Mxfp4RowsScalesFn = void (*)(int n, int rows, float* s, const void* w, const void* const* a,
+                                  const float* const* dy);
+using Mxfp4X2RowsPrepFn = void (*)(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
+                                  const void* const* qpack, const float* const* dy, const void* const* seeds);
+using Mxfp4PrepFn = void (*)(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy,
+                             void* const* seeds);
+using Mxfp4X2RowsSignFn = void (*)(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
+                                    const void* const* qpack, const float* const* dy);
+using Mxfp4PrepSignFn = void (*)(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy);
+
+/// A weight row against several Q8_0 activation rows with precomputed float block scales.
+Mxfp4RowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept;
+/// Two weight rows sharing prepared Q8_0 activations (+12 bias seed kernel).
+Mxfp4X2RowsPrepFn cpu_x2_rows_prep(quant::Type type, quant::Arith arith) noexcept;
+Mxfp4PrepFn cpu_mxfp4_prep(quant::Arith arith) noexcept;
+/// Two weight rows with the sign trick (packed codes and scales only).
+Mxfp4X2RowsSignFn cpu_x2_rows_sign(quant::Type type, quant::Arith arith) noexcept;
+Mxfp4PrepSignFn cpu_mxfp4_prep_sign(quant::Arith arith) noexcept;
 
 /// For each of `rows` tokens, with n_embd values of x and of out each:
 /// out = sum over the token's experts of weight * down(silu(min(gate x, limit)) * clamp(up x, -limit, limit)),

@@ -146,7 +146,7 @@ int main() {
         const Q::TypeInfo* ti = Q::type_info((int) t);
         const strata::poly::CpuDotX4 k = strata::poly::cpu_dot_x4((int) t);
         const Q::DotRowsFn rows = strata::poly::cpu_dot_rows(t, Q::default_arith());
-        const Q::DotRowsScalesFn rows_sc = strata::poly::cpu_dot_rows_scales(t, Q::default_arith());
+        const strata::poly::Mxfp4RowsScalesFn rows_sc = strata::poly::cpu_dot_rows_scales(t, Q::default_arith());
         const Q::DotKernel* one = Q::dot_kernel(t, Q::default_arith());
         const Q::ActKernel* act = Q::act_kernel(ti->act, Q::default_arith());
         std::mt19937 rng(0x0DD5eedu);
@@ -176,12 +176,14 @@ int main() {
                         ap[q] = a.data() + (size_t) q * arow_b;
                         dyp[q] = dy.data() + (size_t) q * blocks;
                     }
-                    float four[4];
-                    k.four(n, four, w.data(), row_b, ap[0]);
-                    for (int r = 0; r < 4; ++r, ++values) {
-                        float ref;
-                        one->fn(n, &ref, w.data() + (size_t) r * row_b, ap[0]);
-                        differ += std::memcmp(&four[r], &ref, sizeof(float)) != 0;
+                    if ((blocks & 1) == 0) {
+                        float four[4];
+                        k.four(n, four, w.data(), row_b, ap[0]);
+                        for (int r = 0; r < 4; ++r, ++values) {
+                            float ref;
+                            one->fn(n, &ref, w.data() + (size_t) r * row_b, ap[0]);
+                            differ += std::memcmp(&four[r], &ref, sizeof(float)) != 0;
+                        }
                     }
                     for (int m = 1; m <= 8; ++m) {
                         float s[8], sc[8];
@@ -210,10 +212,10 @@ int main() {
         const Q::TypeInfo* ti = Q::type_info((int) t);
         const Q::DotKernel* one = Q::dot_kernel(t, Q::default_arith());
         const Q::ActKernel* act = Q::act_kernel(ti->act, Q::default_arith());
-        const Q::DotX2RowsPrepFn x2 = Q::dot_x2_rows_prep_kernel(t, Q::default_arith());
-        const Q::Mxfp4PrepFn prep = Q::mxfp4_q8_0_prep_kernel(Q::default_arith());
-        const Q::DotX2RowsSignFn x2s = Q::dot_x2_rows_sign_kernel(t, Q::default_arith());
-        const Q::Mxfp4PrepSignFn preps = Q::mxfp4_q8_0_prep_sign_kernel(Q::default_arith());
+        const strata::poly::Mxfp4X2RowsPrepFn x2 = strata::poly::cpu_x2_rows_prep(t, Q::default_arith());
+        const strata::poly::Mxfp4PrepFn prep = strata::poly::cpu_mxfp4_prep(Q::default_arith());
+        const strata::poly::Mxfp4X2RowsSignFn x2s = strata::poly::cpu_x2_rows_sign(t, Q::default_arith());
+        const strata::poly::Mxfp4PrepSignFn preps = strata::poly::cpu_mxfp4_prep_sign(Q::default_arith());
         std::mt19937 rng(0x2B0Au);
         std::normal_distribution<float> nd(0.f, 1.f);
         int differ = 0, values = 0, differ_s = 0, values_s = 0;

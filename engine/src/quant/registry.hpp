@@ -38,12 +38,6 @@ DotTable avx512vbmi_dot_table() noexcept;   // x86/dot_avx512vbmi.cpp (Arith::Av
 DotTable avxvnni_dot_table() noexcept;   // x86/dot_avxvnni.cpp  (Arith::Avx2 bits with AVX-VNNI, Isa::AvxVnni), with STRATA_QUANT_AVXVNNI
 DotX4Table avxvnni_dot_x4_table() noexcept; // x86/dot_avxvnni.cpp (its 4-row kernels), with STRATA_QUANT_AVXVNNI
 DotRowsFn avx2_dot_rows(Type w) noexcept;   // x86/dot_avx2.cpp: dot_rows_kernel() of the Avx2 contract, or nullptr
-DotRowsFn avx512_dot_rows(Type w) noexcept; // x86/dot_avx512.cpp: multi-activation rows of the Avx2 contract, or nullptr
-DotRowsScalesFn avx512_dot_rows_scales(Type w) noexcept; // x86/dot_avx512.cpp: rows with precomputed activation block scales
-DotX2RowsPrepFn avx512_dot_x2_rows_prep(Type w) noexcept; // x86/dot_avx512.cpp: two weight rows sharing activations
-Mxfp4PrepFn avx512_mxfp4_q8_0_prep() noexcept; // x86/dot_avx512.cpp: packed codes, fp32 scales, bias seeds
-DotX2RowsSignFn avx512_dot_x2_rows_sign(Type w) noexcept; // x86/dot_avx512.cpp: two rows, sign trick, qpack+dy
-Mxfp4PrepSignFn avx512_mxfp4_q8_0_prep_sign() noexcept; // x86/dot_avx512.cpp: packed codes and fp32 scales
 DotX4Table avx512_dot_x4_table() noexcept; // x86/dot_avx512.cpp (4-row shared-activation VPDPBUSD/VPDPWSSD kernels)
 #endif
 

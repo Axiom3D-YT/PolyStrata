@@ -79,56 +79,12 @@ const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, 
 
 DotRowsFn dot_rows_kernel(Type w, Arith a) noexcept {
 #ifdef STRATA_QUANT_X86_TIERS
-    if (a == Arith::Avx2) {
-        if (isa_ok(Isa::Avx512))
-            if (DotRowsFn f = avx512_dot_rows(w)) return f;
-        if (isa_ok(Isa::Avx2)) return avx2_dot_rows(w);
-    }
+    if (a == Arith::Avx2 && isa_ok(Isa::Avx2)) return avx2_dot_rows(w);
 #endif
 #ifdef STRATA_QUANT_ARM_TIERS
     if (a == Arith::Neon && isa_ok(Isa::Neon)) return neon_dot_rows(w);
 #endif
     (void) w, (void) a;
-    return nullptr;
-}
-
-DotRowsScalesFn dot_rows_scales_kernel(Type w, Arith a) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    if (a == Arith::Avx2 && isa_ok(Isa::Avx512)) return avx512_dot_rows_scales(w);
-#endif
-    (void) w, (void) a;
-    return nullptr;
-}
-
-DotX2RowsPrepFn dot_x2_rows_prep_kernel(Type w, Arith a) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    if (a == Arith::Avx2 && isa_ok(Isa::Avx512)) return avx512_dot_x2_rows_prep(w);
-#endif
-    (void) w, (void) a;
-    return nullptr;
-}
-
-Mxfp4PrepFn mxfp4_q8_0_prep_kernel(Arith a) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    if (a == Arith::Avx2 && isa_ok(Isa::Avx512)) return avx512_mxfp4_q8_0_prep();
-#endif
-    (void) a;
-    return nullptr;
-}
-
-DotX2RowsSignFn dot_x2_rows_sign_kernel(Type w, Arith a) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    if (a == Arith::Avx2 && isa_ok(Isa::Avx512)) return avx512_dot_x2_rows_sign(w);
-#endif
-    (void) w, (void) a;
-    return nullptr;
-}
-
-Mxfp4PrepSignFn mxfp4_q8_0_prep_sign_kernel(Arith a) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    if (a == Arith::Avx2 && isa_ok(Isa::Avx512)) return avx512_mxfp4_q8_0_prep_sign();
-#endif
-    (void) a;
     return nullptr;
 }
 

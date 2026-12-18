@@ -31,7 +31,26 @@ void cpu_iq2xs_avx2_dot_rows(int n, int rows, float* s, const void* w, const voi
 }  // namespace detail
 #endif
 
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+namespace detail {
+void dot_mxfp4_q8_0_rows(int n, int rows, float* s, const void* w, const void* const* a);
+void dot_mxfp4_q8_0_rows_scaled(int n, int rows, float* s, const void* w, const void* const* a,
+                                const float* const* dy);
+void dot_mxfp4_q8_0_x2_rows_qp(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
+                               const void* const* qpack, const float* const* dy, const void* const* seeds);
+void mxfp4_q8_0_prep(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy,
+                     void* const* seeds);
+void dot_mxfp4_q8_0_x2_rows_sign(int n, int rows, float* s0, float* s1, const void* w_base, size_t row_bytes,
+                                 const void* const* qpack, const float* const* dy);
+void mxfp4_q8_0_prep_sign(int n, int rows, const void* const* a, uint8_t* const* qpack, float* const* dy);
+}  // namespace detail
+#endif
+
 quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+    if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
+        return detail::dot_mxfp4_q8_0_rows;
+#endif
 #ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
     if (type == quant::Type::IQ2_XS && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
         return detail::cpu_iq2xs_avx2_dot_rows;
@@ -39,8 +58,49 @@ quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
     return quant::dot_rows_kernel(type, arith);
 }
 
-quant::DotRowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept {
-    return quant::dot_rows_scales_kernel(type, arith);
+Mxfp4RowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+    if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
+        return detail::dot_mxfp4_q8_0_rows_scaled;
+#endif
+    (void) type, (void) arith;
+    return nullptr;
+}
+
+Mxfp4X2RowsPrepFn cpu_x2_rows_prep(quant::Type type, quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+    if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
+        return detail::dot_mxfp4_q8_0_x2_rows_qp;
+#endif
+    (void) type, (void) arith;
+    return nullptr;
+}
+
+Mxfp4PrepFn cpu_mxfp4_prep(quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+    if (arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
+        return detail::mxfp4_q8_0_prep;
+#endif
+    (void) arith;
+    return nullptr;
+}
+
+Mxfp4X2RowsSignFn cpu_x2_rows_sign(quant::Type type, quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+    if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
+        return detail::dot_mxfp4_q8_0_x2_rows_sign;
+#endif
+    (void) type, (void) arith;
+    return nullptr;
+}
+
+Mxfp4PrepSignFn cpu_mxfp4_prep_sign(quant::Arith arith) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
+    if (arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
+        return detail::mxfp4_q8_0_prep_sign;
+#endif
+    (void) arith;
+    return nullptr;
 }
 
 namespace {
@@ -112,9 +172,9 @@ void dot_bf16(int n, float* s, const void* w, const void* a) {
 struct Rows {
     DotFn dot = nullptr;
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
-    Q::DotRowsScalesFn dots_sc = nullptr;  // dots with precomputed activation block scales, where there is one
-    Q::DotX2RowsPrepFn x2prep = nullptr;   // two weight rows sharing prepared activations, where there is one
-    Q::DotX2RowsSignFn x2sign = nullptr;   // two weight rows, sign trick, packed codes + scales only
+    Mxfp4RowsScalesFn dots_sc = nullptr;   // dots with precomputed activation block scales, where there is one
+    Mxfp4X2RowsPrepFn x2prep = nullptr;    // two weight rows sharing prepared activations, where there is one
+    Mxfp4X2RowsSignFn x2sign = nullptr;    // two weight rows, sign trick, packed codes + scales only
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
     int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
@@ -144,8 +204,8 @@ Rows rows_of(int type) {
     r.dot = dot->fn;
     r.dots = cpu_dot_rows(t->type, arith);
     r.dots_sc = cpu_dot_rows_scales(t->type, arith);
-    r.x2prep = Q::dot_x2_rows_prep_kernel(t->type, arith);
-    r.x2sign = Q::dot_x2_rows_sign_kernel(t->type, arith);
+    r.x2prep = cpu_x2_rows_prep(t->type, arith);
+    r.x2sign = cpu_x2_rows_sign(t->type, arith);
     // the layer's four-row kernel of dot's own level only: one of another level (AVX-512 beside the AVX2 Q4_K the
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);
@@ -647,8 +707,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                             td.act_type == (int) Q::Type::Q8_0 && tg.act_blck == 32 && td.act_blck == 32 &&
                             tg.act_block == 34 && td.act_block == 34 && (n_embd % 32) == 0 && (n_ff % 32) == 0;
     const Q::Arith arith = Q::default_arith();
-    const Q::Mxfp4PrepFn prep = use_scales ? Q::mxfp4_q8_0_prep_kernel(arith) : nullptr;
-    const Q::Mxfp4PrepSignFn prep_sign = use_scales ? Q::mxfp4_q8_0_prep_sign_kernel(arith) : nullptr;
+    const Mxfp4PrepFn prep = use_scales ? cpu_mxfp4_prep(arith) : nullptr;
+    const Mxfp4PrepSignFn prep_sign = use_scales ? cpu_mxfp4_prep_sign(arith) : nullptr;
     // The +12 seed kernel wins for the small K = latent width (few bytes of seed per row); the sign-trick kernel
     // halves the prepared footprint for the wide K = n_ff down products, keeping K = 4096 activations in L1.
     const bool use_x2_up = use_scales && prep && tg.x2prep && tu.x2prep && n_embd <= 1024 && cpu_x2_enabled();
