@@ -645,6 +645,9 @@ MODEL_CARD_SAMPLING = {
     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    # Mistral 5 Nano (NemoChonk): Mistral's documented sampling recipe (top_p 0.95 loops)
+    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                  "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}},
 }
 
 

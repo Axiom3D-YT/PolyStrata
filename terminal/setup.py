@@ -1353,8 +1353,8 @@ FAMILIES = {
                   "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF") +
                         "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
                   "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
-                  "tag": "nemochonk-", "name": "mistral-5-nano", "engine": "poly", "vision": False,
-                  "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
+                  "tag": "nemochonk-", "name": "mistral-5-nano", "arch": "nemochonk", "engine": "poly",
+                  "vision": False, "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
                   "default_context": 65536,
                   "contexts": [8192, 32768, 65536, 131072, 204800],
                   "local_template": "serve/mistral_nemochonk.jinja",

@@ -290,6 +290,7 @@ FALLBACK_FAMILIES = {
                   "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
                            "default; a 53 GB MXFP4_MOE file, ~57 GB of RAM beside an 8 GB card; text only",
                   "tag": "nemochonk-", "engine": "poly", "vision": False, "experimental": True,
+                  "default_context": 65536,
                   "models": {"MXFP4_MOE": {
                       "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights; the only quantization "
                                "this engine version runs",

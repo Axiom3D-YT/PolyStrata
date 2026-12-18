@@ -1525,5 +1525,26 @@
     "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"
    ]
   }
+ },
+ "nemochonk/MXFP4_MOE": {
+  "engine": "strata-poly",
+  "archs": [
+   "nemochonk"
+  ],
+  "files": [
+   "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
+   "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf"
+  ],
+  "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "pins": {
+   "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf": [
+    31282506496,
+    "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"
+   ],
+   "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf": [
+    22100037408,
+    "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"
+   ]
+  }
  }
 }
