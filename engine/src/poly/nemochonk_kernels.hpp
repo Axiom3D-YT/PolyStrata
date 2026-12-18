@@ -10,15 +10,74 @@ namespace strata::poly::nemochonk {
 /// Kept separate so the caller can reuse strata::poly::rms_norm() with the layer's norm weight.
 void hc3_sum(const float* r, const float* w, float* cur, int n_embd, int rows, void* stream);
 
+/// Three-stream wide residual read + RMS norm(s) in one pass over r: xn = rms_norm(sum_s wa[s] * r[s], attn_norm),
+/// and when shortcut is not null shortcut = rms_norm(sum_s wm[s] * r[s], moe_norm).  Same bits as hc3_sum() then
+/// rms_norm() (same block size and reduction order).
+void hc3_pre_norm(const float* r, const float* wa, const float* attn_norm, const float* wm, const float* moe_norm,
+                  float* xn, float* shortcut, void* xq, int n_embd, int rows, float eps, void* stream,
+                  void* xq_short = nullptr);
+
+/// hc3_write() of the attention update into r, then hc3_sum(hc_ffn_read) + rms_norm() into xn.
+void hc3_write_ffn_norm(float* r, const float* mix, const float* w, const float* update, const float* w_ffn_read,
+                        const float* ffn_norm, float* xn, void* xq, int n_embd, int rows, float eps, void* stream);
+
+/// output_rows: hc3_sum(hc_head_read) + rms_norm(out_norm) into h.
+void hc3_head_norm(const float* r, const float* w_head_read, const float* out_norm, float* h, int n_embd, int rows,
+                   float eps, void* stream);
+
 /// NemoChonk's three-stream wide residual write:
 ///   r'[s] = sum_t mix[s * 3 + t] * r[t] + w[s] * update,  s = 0..2
-void hc3_write(float* r, const float* mix, const float* w, const float* update, int n_embd, int rows, void* stream);
+void hc3_write(float* r, const float* mix, const float* w, const float* update, int n_embd, int rows, void* stream,
+               const float* extra = nullptr);
 
 /// relu(limit * tanh(x / limit))^2, in place when y == x.  NemoChonk's squared-ReLU activation.
 void sqrelu_clamp(const float* x, float* y, int n, float limit, void* stream);
 
 /// In-place L2 normalization of `rows` rows of `width` values: x /= sqrt(sum(x^2) + eps), then * extra_scale.
 void l2_norm_rows(float* x, int rows, int width, float eps, float extra_scale, void* stream);
+
+/// Decode GDP: the causal conv4+SiLU and L2 norms of q, k and v in one launch each (3 conv calls and 2 L2 calls
+/// become 2 launches), the exact per-channel and per-row arithmetic of conv4_silu() and l2_norm_rows().
+void gdp_conv3_silu_decode(const float* q_in, const float* k_in, const float* v_in, float* q_state, float* k_state,
+                           float* v_state, const float* q_w, const float* k_w, const float* v_w, float* q_out,
+                           float* k_out, float* v_out, int q_channels, int k_channels, int v_channels, void* stream);
+void l2_norm_qk_decode(float* q, float* k, int q_rows, int k_rows, int width, float eps, float q_scale,
+                       float k_scale, void* stream);
+
+/// Decode GDP gate/norm writing both the float output and its Q8_1 image (same bytes as native_quantize_q8_1) for
+/// the following projection.
+void gdp_gate_norm_q8(const float* o, const float* gate, const float* ssm_norm, float* y, void* y_q8, int rows,
+                      int heads, int v_dim, float eps, void* stream);
+
+/// Squared-ReLU clamp of n floats (n a multiple of 32) quantized straight to Q8_1 blocks in one launch, replacing
+/// sqrelu_clamp() then native_quantize_q8_1().
+void sqrelu_q8_1(const float* x, void* x_q8, int n, float limit, void* stream);
+
+/// Decode MoE epilogue: out_q8 = q8_1(rms_norm(cpu_out + sum_{j<nc} w[j] * gpu_out[j], routed_norm)) in one launch.
+/// gpu_out has nc contiguous rows of `latent` floats, cpu_out has one row when not null, weights are host floats.
+void decode_moe_combine_norm_q8(const float* gpu_out, const float* weights, int nc, const float* cpu_out,
+                                const float* norm_w, void* out_q8, int latent, float eps, void* stream);
+
+/// Decode MoE epilogue all in one launch: weighted sum of the resident outputs and CPU output, routed RMS norm,
+/// Q8_1 image, latent_up Q8_0 projection and the hc3 wide-residual write of fo + latent_up.  Returns false (nothing
+/// launched) when a condition does not hold; the caller runs the separate steps then.
+bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, int nc, const float* cpu_out,
+                                   const float* norm_w, const void* latent_up_w, float* r, const float* fo,
+                                   const float* mix, const float* wmix, void* q8_scratch, int n_embd, int latent,
+                                   float eps, void* stream);
+
+/// Decode MoE router + latent shortcut in one launch: F32 gate_inp (n_expert rows) and Q8_0 latent_down (latent rows)
+/// against the same pre-mixer shortcut (float and its Q8_1 image), the outputs contiguous as out[0..n_expert+latent).
+bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut, const void* shortcut_q8,
+                          float* out, int n_embd, int n_expert, int latent, void* stream);
+
+/// Decode attention: store three fp16 rows (K, V, indexer K) to their caches in one launch.
+void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint16_t* k_cache, uint16_t* v_cache,
+                        uint16_t* idx_keys, int kv_dim, int idx_dim, int64_t pos, void* stream);
+
+/// Decode attention: layer norm of xn into fo and its Q8_1 image for the indexer query projection.
+void layer_norm_q8_decode(const float* x, const float* w, const float* b, float* y, void* y_q8, int n, float eps,
+                          void* stream);
 
 /// GDP's recurrent delta-rule updates: r = 3 Householder updates per token, decay on update 0 only, output read on
 /// update r-1.  q_norm is scoped by q_scale (the caller applies 1/sqrt(dim) as in gdn_step()).
@@ -28,15 +87,35 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
                     const float* beta, const float* dt_bias, const float* ssm_a, float* state, float* out,
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream);
 
-/// GDP output gate and norm: y = rms_norm_per_head(o, v_dim, eps) * silu(gate) * ssm_norm.
+/// GDP output gate and norm: y = rms_norm_per_head(o * silu(gate), v_dim, eps) * ssm_norm.
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads,
                    int v_dim, float eps, void* stream);
 
+/// DSA indexer scores for 4 heads of 128 values (NemoChonk): score[tok][p] = sum_h relu(q[tok,h] . keys[p]) *
+/// w[tok,h] * wscale for p < pos + tok + 1.  `rows` tokens in one launch (one key tile is shared by the warps).
+/// Indexer keys are fp16 rows of 128 values.
+void idx_score4(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
+                int64_t pos, float wscale, void* stream);
+
+/// The same scores for other head counts (any head_dim handled as 128-value rows here; kept for fixtures).
+void idx_score_f16(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int dim,
+                   int n_head, int64_t pos, int rows, float wscale, void* stream);
+
+/// Prompt i8 GEMM activation quantization matching the CPU Q8_0 quantizer: row i of xq is x[ids[i]] (row i without
+/// ids), codes K bytes a row, FP32 scales (the half-rounded block scale) K/32 floats a row after the codes.
+void i8_quantize_q8(const float* x, const int32_t* ids, long long ld, int rows, int K, void* xq, void* stream);
+
+/// Prompt resident-expert epilogue: for each token t, out[t] += sum over its routes (off[t]..off[t+1]) of
+/// w[i] * delta[idx[i]] (delta rows of `latent` floats).
+void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, const float* w, int n_tokens,
+                int latent, float* out, void* stream);
+
 /// Sparse/dense MQA attention for NemoChonk.  K and V caches are fp16 rows of head_dim floats.
 /// For query row t: if t < dense_rows, attends keys 0..pos+t (causal); otherwise attends the top_k indices in
-/// sel[t * sel_stride ...].  out is [rows, n_head * head_dim].
+/// sel[t * sel_stride ...].  out is [rows, n_head * head_dim].  `partial` is scratch of at least
+/// n_head * 32 * (head_dim + 2) floats for the split-K decode path (may be null only when rows > 1).
 void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, const int32_t* sel, int sel_stride,
             int top_k, int dense_rows, int64_t pos, int rows, int n_head, int head_dim, float scale, float* out,
-            void* stream);
+            float* partial, void* stream);
 
 }  // namespace strata::poly::nemochonk

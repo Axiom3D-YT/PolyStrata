@@ -140,6 +140,163 @@ int main() {
     }
     std::printf("cpu_x4_test: %d types with a several-rows kernel, %s\n", rows_checked, rows_failed ? "FAIL" : "PASS");
 
+    // MXFP4 odd block counts (odd n / 32) and the precomputed-scale rows kernel.
+    {
+        const Q::Type t = Q::Type::MXFP4;
+        const Q::TypeInfo* ti = Q::type_info((int) t);
+        const strata::poly::CpuDotX4 k = strata::poly::cpu_dot_x4((int) t);
+        const Q::DotRowsFn rows = strata::poly::cpu_dot_rows(t, Q::default_arith());
+        const Q::DotRowsScalesFn rows_sc = strata::poly::cpu_dot_rows_scales(t, Q::default_arith());
+        const Q::DotKernel* one = Q::dot_kernel(t, Q::default_arith());
+        const Q::ActKernel* act = Q::act_kernel(ti->act, Q::default_arith());
+        std::mt19937 rng(0x0DD5eedu);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        int differ = 0, values = 0;
+        if (one && k.four && rows && rows_sc && act) {
+            for (const int n : {96, 160, 288, 320, 768, 4096}) {
+                const int blocks = n / ti->blck;
+                const size_t row_b = Q::row_bytes((int) t, n);
+                const size_t arow_b = Q::row_bytes((int) ti->act, n);
+                std::vector<uint8_t> w(row_b * 4), a(8 * arow_b);
+                std::vector<float> x((size_t) n), dy(8 * blocks);
+                for (int trial = 0; trial < 32; ++trial) {
+                    fill(t, w, 4 * blocks, rng);
+                    for (int q = 0; q < 8; ++q) {
+                        for (auto& v : x) v = nd(rng);
+                        act->fn(x.data(), a.data() + (size_t) q * arow_b, n);
+                        for (int b = 0; b < blocks; ++b) {
+                            uint16_t h;
+                            std::memcpy(&h, a.data() + (size_t) q * arow_b + (size_t) b * 34, 2);
+                            dy[(size_t) q * blocks + b] = Q::fp16_to_fp32(h);
+                        }
+                    }
+                    const void* ap[8];
+                    const float* dyp[8];
+                    for (int q = 0; q < 8; ++q) {
+                        ap[q] = a.data() + (size_t) q * arow_b;
+                        dyp[q] = dy.data() + (size_t) q * blocks;
+                    }
+                    float four[4];
+                    k.four(n, four, w.data(), row_b, ap[0]);
+                    for (int r = 0; r < 4; ++r, ++values) {
+                        float ref;
+                        one->fn(n, &ref, w.data() + (size_t) r * row_b, ap[0]);
+                        differ += std::memcmp(&four[r], &ref, sizeof(float)) != 0;
+                    }
+                    for (int m = 1; m <= 8; ++m) {
+                        float s[8], sc[8];
+                        rows(n, m, s, w.data(), ap);
+                        rows_sc(n, m, sc, w.data(), ap, dyp);
+                        for (int q = 0; q < m; ++q, ++values) {
+                            float ref;
+                            one->fn(n, &ref, w.data(), ap[q]);
+                            differ += std::memcmp(&s[q], &ref, sizeof(float)) != 0;
+                            differ += std::memcmp(&sc[q], &ref, sizeof(float)) != 0;
+                        }
+                    }
+                }
+            }
+            std::printf("cpu_x4_test: mxfp4 odd blocks + precomputed scales: %d of %d values differ\n", differ, values);
+            failed += differ != 0;
+        } else {
+            std::printf("cpu_x4_test: mxfp4 odd blocks + precomputed scales skipped (no kernel)\n");
+        }
+    }
+
+    // Two-weight-row MXFP4 kernels with prepared activations: +12 bias seeds (seed kernel) and sign trick
+    // (qpack + dy only).  Both must give one->fn's bits for every row count 1..16 and odd block widths.
+    {
+        const Q::Type t = Q::Type::MXFP4;
+        const Q::TypeInfo* ti = Q::type_info((int) t);
+        const Q::DotKernel* one = Q::dot_kernel(t, Q::default_arith());
+        const Q::ActKernel* act = Q::act_kernel(ti->act, Q::default_arith());
+        const Q::DotX2RowsPrepFn x2 = Q::dot_x2_rows_prep_kernel(t, Q::default_arith());
+        const Q::Mxfp4PrepFn prep = Q::mxfp4_q8_0_prep_kernel(Q::default_arith());
+        const Q::DotX2RowsSignFn x2s = Q::dot_x2_rows_sign_kernel(t, Q::default_arith());
+        const Q::Mxfp4PrepSignFn preps = Q::mxfp4_q8_0_prep_sign_kernel(Q::default_arith());
+        std::mt19937 rng(0x2B0Au);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        int differ = 0, values = 0, differ_s = 0, values_s = 0;
+        if (one && act && x2 && prep) {
+            for (const int n : {96, 160, 288, 768, 4096}) {
+                const int blocks = n / ti->blck;
+                const size_t row_b = Q::row_bytes((int) t, n);
+                const size_t arow_b = Q::row_bytes((int) ti->act, n);
+                std::vector<uint8_t> w(2 * row_b), a(16 * arow_b);
+                std::vector<float> x((size_t) n);
+                std::vector<uint8_t> qp(16 * blocks * 32), sd(16 * blocks * 32);
+                std::vector<uint8_t> qps(16 * blocks * 32);
+                std::vector<float> dy(16 * blocks), dys(16 * blocks);
+                for (int trial = 0; trial < 16; ++trial) {
+                    fill(t, w, 2 * blocks, rng);
+                    for (int q = 0; q < 16; ++q) {
+                        for (auto& v : x) v = nd(rng);
+                        act->fn(x.data(), a.data() + (size_t) q * arow_b, n);
+                    }
+                    const void* ap[16];
+                    const void* qpp[16];
+                    const void* sdp[16];
+                    const void* qpsp[16];
+                    const float* dyp[16];
+                    const float* dysp[16];
+                    for (int q = 0; q < 16; ++q) {
+                        ap[q] = a.data() + (size_t) q * arow_b;
+                        qpp[q] = qp.data() + (size_t) q * blocks * 32;
+                        sdp[q] = sd.data() + (size_t) q * blocks * 32;
+                        qpsp[q] = qps.data() + (size_t) q * blocks * 32;
+                        dyp[q] = dy.data() + (size_t) q * blocks;
+                        dysp[q] = dys.data() + (size_t) q * blocks;
+                    }
+                    prep(n, 16, ap, (uint8_t* const*) qpp, (float* const*) dyp, (void* const*) sdp);
+                    if (preps) {
+                        preps(n, 16, ap, (uint8_t* const*) qpsp, (float* const*) dysp);
+                        // Both prep paths must agree on packed codes and float scales.
+                        for (int q = 0; q < 16; ++q) {
+                            differ_s += std::memcmp(qpp[q], qpsp[q], (size_t) blocks * 32) != 0;
+                            differ_s += std::memcmp(dyp[q], dysp[q], (size_t) blocks * sizeof(float)) != 0;
+                        }
+                    }
+                    for (int m = 1; m <= 16; ++m) {
+                        float s0[16], s1[16];
+                        x2(n, m, s0, s1, w.data(), row_b, qpp, dyp, sdp);
+                        for (int q = 0; q < m; ++q) {
+                            float r0, r1;
+                            one->fn(n, &r0, w.data(), ap[q]);
+                            one->fn(n, &r1, w.data() + row_b, ap[q]);
+                            differ += std::memcmp(&s0[q], &r0, sizeof(float)) != 0;
+                            differ += std::memcmp(&s1[q], &r1, sizeof(float)) != 0;
+                            values += 2;
+                        }
+                    }
+                    if (x2s && preps) {
+                        for (int m = 1; m <= 16; ++m) {
+                            float s0[16], s1[16];
+                            x2s(n, m, s0, s1, w.data(), row_b, qpsp, dysp);
+                            for (int q = 0; q < m; ++q) {
+                                float r0, r1;
+                                one->fn(n, &r0, w.data(), ap[q]);
+                                one->fn(n, &r1, w.data() + row_b, ap[q]);
+                                differ_s += std::memcmp(&s0[q], &r0, sizeof(float)) != 0;
+                                differ_s += std::memcmp(&s1[q], &r1, sizeof(float)) != 0;
+                                values_s += 2;
+                            }
+                        }
+                    }
+                }
+            }
+            std::printf("cpu_x4_test: mxfp4 two-row prepared (seed): %d of %d values differ\n", differ, values);
+            failed += differ != 0;
+            if (x2s && preps) {
+                std::printf("cpu_x4_test: mxfp4 two-row prepared (sign): %d of %d values differ\n", differ_s, values_s);
+                failed += differ_s != 0;
+            } else {
+                std::printf("cpu_x4_test: mxfp4 two-row sign skipped (no kernel)\n");
+            }
+        } else {
+            std::printf("cpu_x4_test: mxfp4 two-row prepared skipped (no kernel)\n");
+        }
+    }
+
     // End-to-end cpu_experts() multi-row bit-exactness (tests dot_rows + dot_x4 + multirow_down together).
     // Expert 0 used by all 4 rows (m=4), Expert 1 by 3 rows (m=3), Expert 2 by 2 rows (m=2), Expert 3 by 1 row (m=1).
     {

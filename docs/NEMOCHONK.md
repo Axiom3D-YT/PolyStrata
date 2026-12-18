@@ -11,8 +11,8 @@ NemoChonk is a hybrid model of 40 blocks. Each block starts with one of two mixe
 
 - **32 GDP layers**: a gated delta-product mixer with 24 heads, 128-value state, 3 Householder updates per token,
   a 4-tap causal convolution and output gating and norm.
-- **8 attention layers**: 2 query heads, one key/value head, 256-value heads, no RoPE. An indexer scores token
-  positions with 4 heads of 128 values and keeps the top 2,048 keys.
+- **8 attention layers**: 16 query heads, one key/value head, 256-value keys/values, no RoPE. An indexer scores
+  token positions with 4 heads of 128 values and keeps the top 2,048 keys.
 
 Hidden state is three residual streams joined by per-layer read/write/mix weights. Every block has a dense or expert
 FFN, or no FFN: 28 MoE blocks, 4 dense blocks and 8 mixer-only blocks. The MoE blocks have 512 experts, top-10 plus

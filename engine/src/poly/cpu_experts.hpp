@@ -137,6 +137,8 @@ CpuDotX4 cpu_dot_x4(int type);
 
 /// The several-activation-rows dot selected for CPU experts, including PolyStrata's own kernels.
 quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept;
+/// The same with precomputed float activation block scales, where the quant layer has one.
+quant::DotRowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept;
 
 /// For each of `rows` tokens, with n_embd values of x and of out each:
 /// out = sum over the token's experts of weight * down(silu(min(gate x, limit)) * clamp(up x, -limit, limit)),

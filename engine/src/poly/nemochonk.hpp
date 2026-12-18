@@ -7,6 +7,7 @@
 //   * DSA-style top-2048 token-position indexer for the attention layers.
 #pragma once
 
+#include "cpu_experts.hpp"
 #include "engine.hpp"
 
 #include <cstdint>
@@ -16,6 +17,7 @@ namespace strata::poly {
 
 class Nemochonk final : public Engine {
 public:
+    ~Nemochonk() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -65,7 +67,7 @@ private:
         Dev idx_k, idx_q_norm, idx_q_norm_b, idx_q_b, idx_k_norm, idx_k_norm_b, idx_proj;
         uint16_t* k_cache = nullptr;   ///< [max_context, 256] fp16
         uint16_t* v_cache = nullptr;   ///< [max_context, 256] fp16
-        float* idx_keys = nullptr;     ///< [max_context, 128] fp32
+        uint16_t* idx_keys = nullptr;  ///< [max_context, 128] fp16
 
         // Dense FFN
         Dev ffn_up, ffn_down;
@@ -111,9 +113,61 @@ private:
           *gdp_beta_ = nullptr, *gdp_o_ = nullptr, *gdp_out_ = nullptr, *gdp_conv_ = nullptr;
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr, *idx_k_ = nullptr, *idx_q_ = nullptr,
           *idx_w_ = nullptr, *score_ = nullptr;
+    float* att_part_ = nullptr;   ///< split-K decode attention partials: heads * 32 * (head_dim + 2) floats
     int32_t* sel_ = nullptr;
     float *latent_in_ = nullptr, *latent_out_ = nullptr, *hid_ = nullptr, *expert_out_ = nullptr;
-    void *xq_lat_ = nullptr, *xq_hid_ = nullptr;
+    float* dec_rl_lat_ = nullptr;   ///< decode: router logits | latent input, contiguous for one D2H copy
+    void *xq_lat_ = nullptr, *xq_hid_ = nullptr, *xq_short_ = nullptr;
+    bool decode_wrote_hc3_ = false;
+    // Decode's batched cached experts and CPU output staging (n == 1).
+    float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
+    void* dec_hid_q8_ = nullptr;
+    void* moe_ev_ = nullptr;
+    float *h_dec_log_ = nullptr, *h_dec_lat_ = nullptr, *h_dec_cpu_ = nullptr;   // pinned (hmalloc)
+    std::vector<int32_t> dec_ids_;
+    std::vector<float> dec_w_, dec_tmp_;
+    std::vector<CpuExpert> dec_cpu_;
+
+    // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
+    static constexpr int kGpuRouteChunk = 512;
+    struct PromptGroup {
+        int e;
+        int start;
+        int count;
+    };
+    struct PromptChunk {
+        uintptr_t base;
+        int rows, mats, max_rows;
+        bool streamed;
+    };
+    bool gqa_inited_ = false, gqa_on_ = false;
+    size_t gqa_max_prompt_rows_ = 0;
+    void *gqa_xq_in_ = nullptr, *gqa_xq_hid_ = nullptr;
+    float *gqa_hid_ = nullptr, *gqa_delta_ = nullptr, *gqa_cpu_dev_ = nullptr;
+    uint8_t *gqa_desc_ = nullptr, *gqa_desc_h_ = nullptr;   // device descriptor block and its pinned copy
+    size_t gqa_off_bounds_ = 0, gqa_off_at_up_ = 0, gqa_off_at_down_ = 0, gqa_off_tok_ = 0, gqa_off_w_ = 0,
+           gqa_off_tok_off_ = 0, gqa_off_pos_idx_ = 0, gqa_off_pos_w_ = 0;
+    size_t gqa_desc_chunk_bytes_ = 0, gqa_desc_bytes_ = 0, gqa_max_chunks_ = 0;
+    float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr;   // pinned prompt input/output staging
+    std::vector<CpuExpert> prompt_ce_;
+    std::vector<int> g_counts_, g_off_, g_cursor_, g_tok_count_, g_tok_cursor_, g_ch_exp_, g_ch_cnt_;
+    std::vector<int32_t> g_all_exp_, g_all_tok_, g_grouped_tok_, g_all_w_;   // g_all_w_ bits of float
+    std::vector<float> g_all_wf_, g_grouped_w_;
+    std::vector<PromptGroup> g_groups_;
+    std::vector<PromptChunk> g_chunks_;
+    // Streamed cold experts: a device ring of expert slots filled asynchronously from host RAM while the CPU
+    // computes the low-use experts; the card runs the streamed experts through the same grouped int8 GEMM.
+    void* gqa_stage_ = nullptr;
+    void* gqa_copy_st_ = nullptr;
+    size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0;
+    int stage_layer_ = -1, stage_epoch_ = 0;
+    std::vector<int> stage_slot_exp_, stage_slot_epoch_;
+    bool stream_on_ = true;
+    int stream_min_uses_ = 12;
+    std::vector<int> s_counts_, s_off_, s_cursor_, s_slot_, s_cpu_counts_;
+    std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
+    std::vector<float> s_all_wf_, s_grouped_w_;
+    std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
 };
 

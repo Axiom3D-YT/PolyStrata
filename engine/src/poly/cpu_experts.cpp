@@ -39,6 +39,10 @@ quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
     return quant::dot_rows_kernel(type, arith);
 }
 
+quant::DotRowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noexcept {
+    return quant::dot_rows_scales_kernel(type, arith);
+}
+
 namespace {
 
 // Rows of gate and up, and of down, a task.  With fewer tasks than several a thread, the last round left threads
@@ -108,6 +112,9 @@ void dot_bf16(int n, float* s, const void* w, const void* a) {
 struct Rows {
     DotFn dot = nullptr;
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
+    Q::DotRowsScalesFn dots_sc = nullptr;  // dots with precomputed activation block scales, where there is one
+    Q::DotX2RowsPrepFn x2prep = nullptr;   // two weight rows sharing prepared activations, where there is one
+    Q::DotX2RowsSignFn x2sign = nullptr;   // two weight rows, sign trick, packed codes + scales only
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
     int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
@@ -136,6 +143,9 @@ Rows rows_of(int type) {
     if (dot == nullptr || act == nullptr) return r;
     r.dot = dot->fn;
     r.dots = cpu_dot_rows(t->type, arith);
+    r.dots_sc = cpu_dot_rows_scales(t->type, arith);
+    r.x2prep = Q::dot_x2_rows_prep_kernel(t->type, arith);
+    r.x2sign = Q::dot_x2_rows_sign_kernel(t->type, arith);
     // the layer's four-row kernel of dot's own level only: one of another level (AVX-512 beside the AVX2 Q4_K the
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);
@@ -151,6 +161,22 @@ Rows rows_of(int type) {
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
 constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
+
+bool cpu_x2_enabled() noexcept {
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_X2");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return env_on;
+}
+
+bool cpu_prof_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CPU_PROFILE");
+        return v != nullptr && v[0] != '0';
+    }();
+    return on;
+}
 
 std::atomic<int> g_cpu_iq8_override{-1};
 
@@ -175,7 +201,8 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
 }
 
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
-              const void* const* a) {
+              const void* const* a, const float* const* dy = nullptr, const void* const* qp = nullptr,
+              const void* const* sd = nullptr) {
     if (m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
         cpu_iq8_supported(t.weight_type)) {
         for (int q = 0; q < nr; ++q) {
@@ -183,7 +210,19 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
         }
         return;
     }
-    if (nr == 4 && t.x4 && !(m > 1 && t.dots)) {
+    if (m > 1 && qp && sd && dy && t.x2prep) {
+        int q = 0;
+        for (; q + 1 < nr; q += 2)
+            t.x2prep(n, m, s[q], s[q + 1], w + (size_t) q * row_bytes, row_bytes, qp, dy, sd);
+        if (q < nr) {
+            if (t.dots_sc) t.dots_sc(n, m, s[q], w + (size_t) q * row_bytes, a, dy);
+            else if (t.dots) t.dots(n, m, s[q], w + (size_t) q * row_bytes, a);
+            else for (int k = 0; k < m; ++k) t.dot(n, s[q] + k, w + (size_t) q * row_bytes, a[k]);
+        }
+        return;
+    }
+    const bool scaled = dy != nullptr && t.dots_sc != nullptr;
+    if (nr == 4 && t.x4 && !(m > 1 && (t.dots || scaled))) {
         for (int k = 0; k < m; ++k) {
             float o[4];
             t.x4(n, o, w, row_bytes, a[k]);
@@ -193,7 +232,8 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
     }
     for (int q = 0; q < nr; ++q) {
         const uint8_t* row = w + (size_t) q * row_bytes;
-        if (m > 1 && t.dots) t.dots(n, m, s[q], row, a);
+        if (m > 1 && scaled) t.dots_sc(n, m, s[q], row, a, dy);
+        else if (m > 1 && t.dots) t.dots(n, m, s[q], row, a);
         else for (int k = 0; k < m; ++k) t.dot(n, s[q] + k, row, a[k]);
     }
 }
@@ -566,6 +606,10 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
+double nemo_now_ms_local() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
@@ -596,6 +640,21 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             any_raw_d = true;
         }
     }
+    // MXFP4 prompt/MTP paths with Q8_0 activations: precompute each activation block's float scale once, then
+    // the several-activations kernel loads it instead of converting the half for every weight row.
+    const bool use_scales = rows > 1 && !own_act && !any_lut_gu && !any_lut_d && tg.dots_sc && tu.dots_sc &&
+                            td.dots_sc && tg.act_type == (int) Q::Type::Q8_0 && tu.act_type == (int) Q::Type::Q8_0 &&
+                            td.act_type == (int) Q::Type::Q8_0 && tg.act_blck == 32 && td.act_blck == 32 &&
+                            tg.act_block == 34 && td.act_block == 34 && (n_embd % 32) == 0 && (n_ff % 32) == 0;
+    const Q::Arith arith = Q::default_arith();
+    const Q::Mxfp4PrepFn prep = use_scales ? Q::mxfp4_q8_0_prep_kernel(arith) : nullptr;
+    const Q::Mxfp4PrepSignFn prep_sign = use_scales ? Q::mxfp4_q8_0_prep_sign_kernel(arith) : nullptr;
+    // The +12 seed kernel wins for the small K = latent width (few bytes of seed per row); the sign-trick kernel
+    // halves the prepared footprint for the wide K = n_ff down products, keeping K = 4096 activations in L1.
+    const bool use_x2_up = use_scales && prep && tg.x2prep && tu.x2prep && n_embd <= 1024 && cpu_x2_enabled();
+    const bool use_x2_down = use_scales && prep_sign && td.x2sign && n_ff > 1024 && cpu_x2_enabled();
+    const double prof_t0 = cpu_prof_enabled() ? nemo_now_ms_local() : 0.0;
+    const int nb_lat = n_embd / 32, nb_hid = n_ff / 32;
     const Q::TmacIsa tmac_isa = (any_lut_gu || any_lut_d) ? Q::tmac_best_isa() : Q::TmacIsa::Scalar;
     const bool own_lut_u = any_lut_gu && (lut_u_grp != lut_g_grp);
     const size_t x_lut_b = any_lut_gu ? Q::tmac_lut_bytes(n_embd) : 0;
@@ -609,12 +668,23 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     static thread_local std::vector<uint8_t> x_lut, x_lut_u, h_lut;
     static thread_local std::vector<float> x_lsc, x_lxs, x_lsc_u, x_lxs_u, h_lsc, h_lxs;
     static thread_local std::vector<float> h;
+    static thread_local std::vector<float> dy_lat, dy_hid;
+    static thread_local std::vector<uint8_t> qp_lat, qp_hid, sd_lat;
     static thread_local std::vector<int> by, run;
     if (any_raw_gu) {
         act.resize((size_t) rows * a_bytes);
         if (own_act) act_u.resize((size_t) rows * au_bytes);
     }
     if (any_raw_d) hq.resize((size_t) n * h_bytes);
+    if (use_scales) {
+        dy_lat.resize((size_t) rows * (size_t) nb_lat);
+        dy_hid.resize((size_t) n * (size_t) nb_hid);
+    }
+    if (use_x2_up) {
+        qp_lat.resize((size_t) rows * (size_t) nb_lat * 32);
+        sd_lat.resize((size_t) rows * (size_t) nb_lat * 32);
+    }
+    if (use_x2_down) qp_hid.resize((size_t) n * (size_t) nb_hid * 32);
     if (any_lut_gu) {
         x_lut.resize((size_t) rows * x_lut_b);
         x_lsc.resize((size_t) rows * x_blk_g);
@@ -662,7 +732,47 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     else
         workers.run(rows, quantize);
     const size_t au_step = own_act ? au_bytes : a_bytes;
+    float* const dylp = use_scales ? dy_lat.data() : nullptr;
+    float* const dyhp = use_scales ? dy_hid.data() : nullptr;
+    uint8_t* const qplp = use_x2_up ? qp_lat.data() : nullptr;
+    uint8_t* const qphp = use_x2_down ? qp_hid.data() : nullptr;
+    uint8_t* const sdlp = use_x2_up ? sd_lat.data() : nullptr;
+    const auto fill_dy = [](const uint8_t* blocks, int nb, float* dst) {
+        for (int b = 0; b < nb; ++b) {
+            uint16_t h;
+            std::memcpy(&h, blocks + (size_t) b * 34, 2);
+            dst[b] = Q::fp16_to_fp32(h);
+        }
+    };
+    const auto prep_one = [&](const uint8_t* blocks, int nb, uint8_t* qp, float* dy, uint8_t* sd) {
+        const void* ap = blocks;
+        uint8_t* qpp = qp;
+        float* dyp = dy;
+        void* sdp = sd;
+        prep(nb * 32, 1, &ap, &qpp, &dyp, &sdp);
+    };
+    const auto prep_one_sign = [&](const uint8_t* blocks, int nb, uint8_t* qp, float* dy) {
+        const void* ap = blocks;
+        uint8_t* qpp = qp;
+        float* dyp = dy;
+        prep_sign(nb * 32, 1, &ap, &qpp, &dyp);
+    };
+    if (use_scales) {
+        const auto fill_row = [&](int t) {
+            const int nb = nb_lat;
+            if (use_x2_up)
+                prep_one(actp + (size_t) t * a_bytes, nb, qplp + (size_t) t * (size_t) nb * 32,
+                         dylp + (size_t) t * (size_t) nb, sdlp + (size_t) t * (size_t) nb * 32);
+            else
+                fill_dy(actp + (size_t) t * a_bytes, nb, dylp + (size_t) t * (size_t) nb);
+        };
+        if (rows <= kRowsOnCaller)
+            for (int t = 0; t < rows; ++t) fill_row(t);
+        else
+            workers.run(rows, fill_row);
+    }
 
+    const double prof_t1 = cpu_prof_enabled() ? nemo_now_ms_local() : 0.0;
     // The uses of one expert next to each other (by), and where each expert's run of them starts (run).
     by.resize((size_t) n);
     std::iota(by.begin(), by.end(), 0);
@@ -771,20 +881,29 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 const int m = std::min(kUses, i1 - i);
                 float gs_tile[kRowsPerTask][kUses], us_tile[kRowsPerTask][kUses];
                 const void *as[kUses], *aus[kUses];
+                const float* dys[kUses];
+                const void* qps[kUses];
+                const void* sds[kUses];
                 for (int k = 0; k < m; ++k) {
-                    as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
-                    aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
+                    const int row = experts[byp[i + k]].row;
+                    as[k] = actp + (size_t) row * a_bytes;
+                    aus[k] = actup + (size_t) row * au_step;
+                    dys[k] = use_scales ? dylp + (size_t) row * nb_lat : nullptr;
+                    qps[k] = use_x2_up ? qplp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
+                    sds[k] = use_x2_up ? sdlp + (size_t) row * (size_t) nb_lat * 32 : nullptr;
                 }
                 if (!ungated_sqrelu) {
                     for (int q = 0; q < span;) {
                         const int nr = q + 4 <= span ? 4 : 1;
-                        products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as);
+                        products(tg, n_embd, nr, m, gs_tile + q, e.gate + (size_t) (r0 + q) * gu_row, gu_row, as,
+                                 use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
                         q += nr;
                     }
                 }
                 for (int q = 0; q < span;) {
                     const int nr = q + 4 <= span ? 4 : 1;
-                    products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (r0 + q) * u_row, u_row, aus);
+                    products(tu, n_embd, nr, m, us_tile + q, e.up + (size_t) (r0 + q) * u_row, u_row, aus,
+                             use_scales ? dys : nullptr, use_x2_up ? qps : nullptr, use_x2_up ? sds : nullptr);
                     q += nr;
                 }
                 for (int k = 0; k < m; ++k, ++i) {
@@ -837,10 +956,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                                       hlxsp + (size_t) j * h_blk_d, tmac_isa);
                 } else {
                     hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+                    if (use_x2_down)
+                        prep_one_sign(hqp + (size_t) j * h_bytes, nb_hid,
+                                      qphp + (size_t) j * (size_t) nb_hid * 32,
+                                      dyhp + (size_t) j * (size_t) nb_hid);
+                    else if (use_scales)
+                        fill_dy(hqp + (size_t) j * h_bytes, nb_hid, dyhp + (size_t) j * (size_t) nb_hid);
                 }
             }
     });
 
+    const double prof_t2 = cpu_prof_enabled() ? nemo_now_ms_local() : 0.0;
     static const bool multirow_down = [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
@@ -891,9 +1017,15 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                                 for (int i = i0; i < i1;) {
                                     const int m = std::min(kUses, i1 - i);
                                     const void* a[kUses];
+                                    const float* dys[kUses];
                                     float o[kUses];
-                                    for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                                    td.dots(n_ff, m, o, drow, a);
+                                    for (int k = 0; k < m; ++k) {
+                                        const int j = byp[i + k];
+                                        a[k] = hqp + (size_t) j * h_bytes;
+                                        dys[k] = use_scales ? dyhp + (size_t) j * nb_hid : nullptr;
+                                    }
+                                    if (use_scales) td.dots_sc(n_ff, m, o, drow, a, dys);
+                                    else td.dots(n_ff, m, o, drow, a);
                                     for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = o[k];
                                     i += m;
                                 }
@@ -960,11 +1092,37 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     for (int i = i0; i < i1;) {
                         const int m = std::min(kUses, i1 - i);
                         const void* a[kUses];
-                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        for (int q = 0; q < nr; ++q) {
-                            float o[kUses];
-                            td.dots(n_ff, m, o, down + (size_t) q * d_row, a);
-                            for (int k = 0; k < m; ++k) one[(size_t) (q0 + q) * n + (size_t) byp[i + k]] = o[k];
+                        const float* dys[kUses];
+                        const void* qps[kUses];
+                        for (int k = 0; k < m; ++k) {
+                            const int j = byp[i + k];
+                            a[k] = hqp + (size_t) j * h_bytes;
+                            dys[k] = use_scales ? dyhp + (size_t) j * nb_hid : nullptr;
+                            qps[k] = use_x2_down ? qphp + (size_t) j * (size_t) nb_hid * 32 : nullptr;
+                        }
+                        if (use_x2_down) {
+                            int q = 0;
+                            for (; q + 1 < nr; q += 2) {
+                                float o0[kUses], o1[kUses];
+                                td.x2sign(n_ff, m, o0, o1, down + (size_t) q * d_row, d_row, qps, dys);
+                                for (int k = 0; k < m; ++k) {
+                                    const int j = byp[i + k];
+                                    one[(size_t) (q0 + q) * n + (size_t) j] = o0[k];
+                                    one[(size_t) (q0 + q + 1) * n + (size_t) j] = o1[k];
+                                }
+                            }
+                            for (; q < nr; ++q) {
+                                float o[kUses];
+                                td.dots_sc(n_ff, m, o, down + (size_t) q * d_row, a, dys);
+                                for (int k = 0; k < m; ++k) one[(size_t) (q0 + q) * n + (size_t) byp[i + k]] = o[k];
+                            }
+                        } else {
+                            for (int q = 0; q < nr; ++q) {
+                                float o[kUses];
+                                if (use_scales) td.dots_sc(n_ff, m, o, down + (size_t) q * d_row, a, dys);
+                                else td.dots(n_ff, m, o, down + (size_t) q * d_row, a);
+                                for (int k = 0; k < m; ++k) one[(size_t) (q0 + q) * n + (size_t) byp[i + k]] = o[k];
+                            }
                         }
                         i += m;
                     }
@@ -996,6 +1154,31 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
     });
+    if (cpu_prof_enabled() && rows > 1) {
+        const double prof_t3 = nemo_now_ms_local();
+        int total_uses = 0, max_uses = 0;
+        for (int u = 0; u < n_run; ++u) {
+            const int uses = runp[u + 1] - runp[u];
+            total_uses += uses;
+            if (uses > max_uses) max_uses = uses;
+        }
+        std::vector<int> lens((size_t) n_run);
+        for (int u = 0; u < n_run; ++u) lens[(size_t) u] = runp[u + 1] - runp[u];
+        std::sort(lens.begin(), lens.end(), std::greater<int>());
+        int cum[5] = {0}, cov[5] = {0};
+        const int cuts[5] = {32, 64, 128, 192, 256};
+        long long sum = 0;
+        size_t li = 0;
+        for (int k = 0; k < 5; ++k) {
+            while (li < lens.size() && (int) li < cuts[k]) sum += lens[li++];
+            cov[k] = total_uses ? (int) (100.0 * (double) sum / (double) total_uses) : 0;
+        }
+        std::fprintf(stderr,
+                     "cpu_prof rows=%d n=%d runs=%d uses=%d max=%d x2=%d: prep=%.2f up=%.2f down=%.2f total=%.2f ms "
+                     "cov32=%d%% cov64=%d%% cov128=%d%% cov192=%d%% cov256=%d%%\n",
+                     rows, n, n_run, total_uses, max_uses, (int) (use_x2_up || use_x2_down), prof_t1 - prof_t0,
+                     prof_t2 - prof_t1, prof_t3 - prof_t2, prof_t3 - prof_t0, cov[0], cov[1], cov[2], cov[3], cov[4]);
+    }
 }
 
 }  // namespace strata::poly
