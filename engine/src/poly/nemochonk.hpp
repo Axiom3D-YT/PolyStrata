@@ -20,6 +20,7 @@ public:
     ~Nemochonk() override;
     bool sees() const override { return true; }
     size_t card_row_bytes() const override;
+    std::string row_format_tag() const override { return "nemochonk-fp16kv-gdr-v1"; }
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
 
@@ -29,6 +30,7 @@ protected:
     void begin_pass() override;
     void on_loaded() override;
     size_t recurrent_floats() const override { return rec_n_calc_; }
+    bool snaps_spread() const override { return true; }
     void alloc_caches() override;
     void assign_scratch() override;
     int widest() const override;
