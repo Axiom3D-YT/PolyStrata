@@ -1,9 +1,9 @@
 # Mistral 5 Nano (NemoChonk)
 
 **Status: experimental.** The `strata-poly` engine has a text-only implementation for Mistral 5 Nano (NemoChonk
-95B-A7B Preview, GGUF architecture `nemochonk`) and reads the `MXFP4_MOE` files. It has been checked on a tiny
-synthetic fixture and on the real 53.4 GB AtomicChat file on an RX 9070 XT 16 GB. Keep this page in step with what
-has actually been run.
+95B-A7B Preview, GGUF architecture `nemochonk`). It has been checked on a tiny synthetic fixture and on real
+53.4-59.1 GB AtomicChat and Unsloth files on an RX 9070 XT 16 GB. Keep this page in step with what has actually been
+run.
 
 ## What the model is
 
@@ -28,11 +28,21 @@ chat template because AtomicChat's GGUF carries a shorter template without tools
 ./setup.sh --family nemochonk
 ```
 
-`./setup.sh --family nemochonk --model MXFP4_MOE` downloads AtomicChat's two MXFP4_MOE shards (53.4 GB), prepares the
-tokenizer and writes `strata-nemochonk-mxfp4_moe.json` and its start script. Only that quantization is supported for
-now. Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--max-context` overrides it. 64K takes about
-0.8 GB of attention-cache VRAM in fp16; 200K takes about 2.4 GB. A 256K context (`--max-context 262144`) has also
-been run on the 16 GB card below.
+`./setup.sh --family nemochonk` offers four pinned sizes:
+
+- `MXFP4_MOE` (the default): AtomicChat's two shards (53.4 GB), MXFP4 routed experts and Q8_0 dense weights.
+- `Q4_K_M`: AtomicChat's two shards (59.1 GB), Q4_K and Q6_K routed experts and Q4_K/Q6_K dense weights: larger than
+  MXFP4_MOE, for testing and comparing the K-quant kernels.
+- `UD-Q4_K_XL`: Unsloth's two shards (53.4 GB), the same MXFP4 experts and Q8_0 dense weights in a different
+  repository.
+- `UD-Q8_K_XL`: Unsloth's two shards (58.0 GB), the same MXFP4 experts with BF16 dense weights.
+
+Setup writes `strata-nemochonk-<size>.json` and its start script. Other NemoChonk GGUFs can be run with
+`--custom-gguf` or `--gguf-dir` when every tensor is a type the engine's kernels read (MXFP4, Q8_0, BF16, F32, F16 and
+the K/IQ quantizations the quant layer and `gemm_iq_i8_grouped` cover); an unreadable type is refused at load with the
+tensor named. Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--max-context` overrides it. 64K takes
+about 0.8 GB of attention-cache VRAM in fp16; 200K takes about 2.4 GB. A 256K context (`--max-context 262144`) has
+also been run on the 16 GB card below.
 
 On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny fixture ran on an RX 9070 XT
 (`gfx1201`) with ROCm.
@@ -43,12 +53,15 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   `strata-poly` code (`engine/src/poly/nemochonk*.{cpp,cu,hpp}`). Attention is sparse: the lightning indexer picks
   the top 2,048 keys per query.
 - Routed experts live in the shared expert cache. Experts resident in VRAM run through `native_mmvq` /
-  `native_mmvq_slots`; uncached experts run on the CPU with Strata's MXFP4/Q8_0 quant kernels. On AVX-512 CPUs,
-  `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations for prompt batching.
-- During prompt prefill, uncached experts used enough times are streamed through a 512 MiB device staging ring and
-  reused across prompt calls, so the prompt path is not limited to one-token CPU expert calls. `STRATA_NEMO_STREAM=0`
-  turns streaming off; `STRATA_NEMO_STAGE_MB` changes the ring size and `STRATA_NEMO_STREAM_MIN_USES` the reuse
-  threshold.
+  `native_mmvq_slots`; uncached experts run on the CPU with Strata's quant kernels (`cpu_experts`) for each layer's
+  tensor type. On AVX-512 CPUs, `cpu_mxfp4_avx512.cpp` adds two-weight-row MXFP4 kernels with prepared Q8_0 activations
+  for prompt batching. Dense layers use the engine's normal `lin` path for Q8_0, BF16, F32 and the quant types its
+  kernels cover.
+- During prompt prefill, the hot grouped GPU path calls `gemm_iq_i8_grouped` with each layer's expert type (MXFP4,
+  Q4_K, Q6_K, Q8_0 and the other types its int8/WMMA kernel takes). Uncached experts used enough times are streamed
+  through a 512 MiB device staging ring and reused across prompt calls, so the prompt path is not limited to
+  one-token CPU expert calls. `STRATA_NEMO_STREAM=0` turns streaming off; `STRATA_NEMO_STAGE_MB` changes the ring size
+  and `STRATA_NEMO_STREAM_MIN_USES` the reuse threshold; `STRATA_NEMO_PROMPT_GPU=0` keeps prompt experts on the CPU.
 - A decode step batches the GDP and attention Q8_0 projections, fuses the GDP convolution, L2 norm, gate norm and
   squared-ReLU quantization, and fuses the MoE weighted sum, routed norm, latent projection and hyper-connection
   write. The shortcut MoE router and latent projection are queued before the mixer so CPU experts overlap with the
@@ -65,7 +78,12 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
 
 - Text only. No image tower, no MTP draft block, no snapshots and no repeated-text window (`--window 1`).
 - One sequence and one card: `--batch`, `--layer-split` and `--draft-model` are refused.
-- Only `MXFP4_MOE` experts and the current dense tensor types are checked. Other NemoChonk quantizations are refused.
+- Quantized tensors must use a type the selected kernels cover. The engine runs the MXFP4_MOE, Q4_K_M, UD-Q4_K_XL and
+  UD-Q8_K_XL files, and each layer's expert type is used by `native_mmvq`, `cpu_experts` and (for prompt batches)
+  `gemm_iq_i8_grouped`; mixed per-layer types such as Me-Daniel's single-file DMix Q2_K (30.7 GB, IQ2_XS/IQ2_XXS/
+  IQ3_XXS experts and Q6_K dense weights) work the same way. Other NemoChonk GGUFs can be run with `--custom-gguf` or
+  `--gguf-dir` when every tensor is a type these kernels read; exotic lower-bit files whose expert types are missing
+  are refused with the type named.
 - `--kv` formats other than fp16 (the default) are not implemented.
 - The AVX-512 MXFP4 CPU kernels are selected at runtime when the CPU has AVX-512 F/DQ/BW/VL + VNNI; other CPUs use
   the generic CPU expert path and have not been benchmarked.
@@ -78,8 +96,10 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   agree bit for bit on the fixture.
 - `poly_cpu_x4_test` checks the MXFP4 AVX-512 kernels bit for bit against the one-row kernel: 0 differing values of
   7,296 for odd block counts and precomputed scales, and 0 of 21,760 for both two-row prepared kernels across row
-  counts 1..16.
-- The real 53.4 GB AtomicChat file (two `MXFP4_MOE` shards) ran on Linux on an RX 9070 XT 16 GB, Ryzen 9 9950X3D
+  counts 1..16. It and `poly_cpu_iq8_test` also check the eight-row IQ CPU kernels (Q3_K, Q4_K, IQ2_XXS, IQ2_XS,
+  IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS) bit for bit against the one-row kernels: 0 differing values with
+  `STRATA_POLY_CPU_IQ8` on or off, and 0 of 4,096 floats in the `cpu_experts(rows=8, m=1..8)` end-to-end check.
+- The real 53.4 GB AtomicChat `MXFP4_MOE` file (two shards) ran on Linux on an RX 9070 XT 16 GB, Ryzen 9 9950X3D
   and 60 GiB RAM with ROCm, `--threads 16`, one server slot:
   - 16,530-token prompt: 14,072 ms (**1,174.6 tokens/s** prefill).
   - 94,665-token prompt: 101,822 ms (**929.7 tokens/s** prefill), 365 tokens generated in 6,751 ms (**54.1 tokens/s**
@@ -96,5 +116,13 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   1,006-token prompts; expert swaps move some experts between the GPU and CPU sums, as in the other `strata-poly`
   engines, so `--expert-swaps 0` keeps the loaded split bit-identical. Short OpenAI chat requests with reasoning,
   streaming, a tool call and a tool-result round trip answered correctly.
+- Quantizations (HIP, RX 9070 XT 16 GB, `--threads 16`, greedy): AtomicChat `MXFP4_MOE`, `Q4_K_M` and Unsloth
+  `UD-Q4_K_XL`, `UD-Q8_K_XL` all answered a 28-token `What is 2+2? Answer with just the number.` prompt with `4` in a
+  24-token cap. On the 2,185-token prompt (above the 2,048-token indexer window), `MXFP4_MOE`, `UD-Q8_K_XL` and
+  Me-Daniel's DMix Q2_K also finished with `4`. `Q4_K_M` uses K-quant dense weights and routed experts; `UD-Q4_K_XL`
+  uses MXFP4 experts with Q8_0 dense weights; `UD-Q8_K_XL` uses MXFP4 experts with BF16 dense weights; `DMix Q2_K`
+  mixes IQ2_XS/IQ2_XXS/IQ3_XXS experts across layers with Q6_K dense weights. DMix answered `4` both with the normal
+  HIP cache and grouped prompt path and with `--no-gpu-experts` (all experts on CPU, with `STRATA_POLY_CPU_IQ8` on
+  and off).
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.

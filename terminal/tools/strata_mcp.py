@@ -288,13 +288,21 @@ FALLBACK_FAMILIES = {
                                       "download_gb": 132.6, "ram_gb": 119, "arena_gb": 125.8}}},
     "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)",
                   "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
-                           "default; a 53 GB MXFP4_MOE file, ~57 GB of RAM beside an 8 GB card; text only",
+                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; text only",
                   "tag": "nemochonk-", "engine": "poly", "vision": False, "experimental": True,
                   "default_context": 65536,
                   "models": {"MXFP4_MOE": {
-                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights; the only quantization "
-                               "this engine version runs",
-                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9}}},
+                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights (AtomicChat)",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9},
+                             "Q4_K_M": {
+                      "about": "Q4_K/Q6_K routed experts, Q4_K/Q6_K dense weights (AtomicChat; larger than MXFP4_MOE)",
+                      "download_gb": 59.1, "ram_gb": 63, "arena_gb": 55.7},
+                             "UD-Q4_K_XL": {
+                      "about": "MXFP4 routed experts, Q8_0 dense weights (Unsloth Dynamic; same memory as MXFP4_MOE)",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9},
+                             "UD-Q8_K_XL": {
+                      "about": "MXFP4 routed experts, BF16 dense weights (Unsloth Dynamic; larger dense weights)",
+                      "download_gb": 58.0, "ram_gb": 62, "arena_gb": 47.9}}},
 }
 OWN_PATH_ENGINE = (0, 1, 45)   # the first engine that runs Qwen3.6-35B-A3B with pictures and parallel requests (setup.py MIN_ENGINE note)
 MEMORY_TIERS = ((62.0, "qwen", "IQ3_S"), (46.0, "qwen", "IQ3_XXS"), (38.0, "swift", "IQ2_XS"))   # as setup.py's: RAM + VRAM floors of the owner's 64 / 48 / 40 GB tiers

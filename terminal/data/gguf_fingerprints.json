@@ -1535,7 +1535,7 @@
    "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
    "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf"
   ],
-  "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF",
   "pins": {
    "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf": [
     31282506496,
@@ -1544,6 +1544,69 @@
    "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf": [
     22100037408,
     "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"
+   ]
+  }
+ },
+ "nemochonk/Q4_K_M": {
+  "engine": "strata-poly",
+  "archs": [
+   "nemochonk"
+  ],
+  "files": [
+   "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00001-of-00002.gguf",
+   "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00002-of-00002.gguf"
+  ],
+  "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF",
+  "pins": {
+   "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00001-of-00002.gguf": [
+    32013085984,
+    "3689ac1bfa0cc400892639db220d08e65f4c95b96ee8d0d87c735c058aa6ec3b"
+   ],
+   "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00002-of-00002.gguf": [
+    27039804640,
+    "4d2c313b970968882139a7ef0d8143dcbee70786821947946eb489b96a8b4299"
+   ]
+  }
+ },
+ "nemochonk/UD-Q4_K_XL": {
+  "engine": "strata-poly",
+  "archs": [
+   "nemochonk"
+  ],
+  "files": [
+   "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+   "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"
+  ],
+  "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "pins": {
+   "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf": [
+    49524185280,
+    "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+   ],
+   "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf": [
+    3858659584,
+    "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+   ]
+  }
+ },
+ "nemochonk/UD-Q8_K_XL": {
+  "engine": "strata-poly",
+  "archs": [
+   "nemochonk"
+  ],
+  "files": [
+   "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+   "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf"
+  ],
+  "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+  "pins": {
+   "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf": [
+    49963182176,
+    "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392"
+   ],
+   "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf": [
+    8061577568,
+    "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26"
    ]
   }
  }

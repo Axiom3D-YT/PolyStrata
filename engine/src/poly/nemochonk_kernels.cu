@@ -928,6 +928,26 @@ struct DecodeMoeWeights {
     float w[16];
 };
 
+__global__ void decode_moe_combine_norm_f32_kernel(const float* __restrict__ gpu_out, DecodeMoeWeights w, int nc,
+                                                   const float* __restrict__ cpu_out,
+                                                   const float* __restrict__ norm_w, float* __restrict__ out,
+                                                   int latent, float eps) {
+    extern __shared__ float sh_x[];
+    __shared__ float part[kWarp];
+    const int tid = (int) threadIdx.x;
+    float ss = 0.0f;
+    for (int d = tid; d < latent; d += (int) blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < nc; ++j) acc += w.w[j] * gpu_out[(size_t) j * (size_t) latent + (size_t) d];
+        if (cpu_out) acc = acc + cpu_out[d];
+        sh_x[d] = acc;
+        ss += acc * acc;
+    }
+    ss = block_sum_n(ss, part);
+    const float scale = 1.0f / sqrtf(ss / (float) latent + eps);
+    for (int d = tid; d < latent; d += (int) blockDim.x) out[d] = sh_x[d] * scale * norm_w[d];
+}
+
 __global__ void decode_moe_combine_norm_q8_kernel(const float* __restrict__ gpu_out, DecodeMoeWeights w, int nc,
                                                   const float* __restrict__ cpu_out,
                                                   const float* __restrict__ norm_w, void* __restrict__ out_q8,
@@ -1194,6 +1214,17 @@ void decode_moe_combine_norm_q8(const float* gpu_out, const float* weights, int 
     decode_moe_combine_norm_q8_kernel<<<1, 256, (size_t) latent * sizeof(float), (cudaStream_t) stream>>>(
         gpu_out, w, nc, cpu_out, norm_w, out_q8, latent, eps);
     check_launch("decode_moe_combine_norm_q8");
+}
+
+void decode_moe_combine_norm(const float* gpu_out, const float* weights, int nc, const float* cpu_out,
+                             const float* norm_w, float* out, int latent, float eps, void* stream) {
+    if (latent <= 0) return;
+    DecodeMoeWeights w{};
+    if (nc > 16) throw std::runtime_error("nemochonk decode_moe_combine_norm: more than 16 experts");
+    for (int j = 0; j < nc; ++j) w.w[j] = weights[j];
+    decode_moe_combine_norm_f32_kernel<<<1, 256, (size_t) latent * sizeof(float), (cudaStream_t) stream>>>(
+        gpu_out, w, nc, cpu_out, norm_w, out, latent, eps);
+    check_launch("decode_moe_combine_norm");
 }
 
 bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, int nc, const float* cpu_out,

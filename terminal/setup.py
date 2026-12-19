@@ -154,7 +154,8 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5ad37d0645bfce69cab202c1077fad1243e25bed",            # 2026-12-08 (2026-12-07 MTP update; GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF": "e7d39139c8de44ba535ae9b10c56bfa34870f160",  # 2026-12-11 (GSQ-RCO IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S)
     "RadixArk/Qwen4-35B-A3B-Dflash2": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
-    "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF": "33135485d074dfb14ae97e65f0c42b35b320fa89",   # 2026-12-17
+    "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF": "bba6846a4e3ac82f21905d03d70607fab2810fda",             # 2026-12-18 (Q4_K_M, BF16 vision encoder)
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF": "25d0e9572ce7fec24a70273d1b1e745f5f052290",         # 2026-12-18 (UD-Q4_K_XL, UD-Q8_K_XL, mmproj)
 }
 
 
@@ -1343,14 +1344,16 @@ FAMILIES = {
                              "mmproj-F16.gguf":
                              (908724544, "39db176176a904b101f5173a4f03e785990f9279f94ab373c4fd629ae7011817")}},
     # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text only, run by strata-poly from
-    # AtomicChat's MXFP4_MOE split GGUF (two shards, 53.4 GB): 32 GDP recurrent mixers, 8 sparse-attention layers,
-    # 28 MoE layers of 512 experts (top 10 + 1 shared) and 4 dense layers.  The engine reads only MXFP4_MOE for now.
-    # Its default context is 64K (the cache rows are 12,288 B a token); 200K is offered too.  No chat template with
-    # tools comes in the file, so setup writes the model's own (serve/mistral_nemochonk.jinja) into the tokenizer.
-    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)", "by": "Mistral AI; MXFP4_MOE GGUF by AtomicChat",
+    # AtomicChat's MXFP4_MOE split GGUF (two shards, 53.4 GB) or Unsloth's dynamic builds (UD-Q4_K_XL with Q8_0
+    # dense weights, UD-Q8_K_XL with BF16 dense weights; the same 32 GDP mixers, 8 sparse-attention layers, 28 MoE
+    # layers of 512 experts top-10 + 1 shared and 4 dense layers): the engine runs MXFP4, Q8_0, BF16 and the K/IQ
+    # quantizations its kernels cover.  Its default context is 64K (the cache rows are 12,288 B a token); 200K is
+    # offered too.  No chat template with tools comes in the file, so setup writes the model's own
+    # (serve/mistral_nemochonk.jinja) into the tokenizer.
+    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)", "by": "Mistral AI; GGUFs by AtomicChat and Unsloth",
                   "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
-                           "default; a 53 GB MXFP4_MOE file, ~57 GB of RAM beside an 8 GB card; text only",
-                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF") +
+                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; text only",
+                  "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF") +
                         "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
                   "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
                   "tag": "nemochonk-", "name": "mistral-5-nano", "arch": "nemochonk", "engine": "poly",
@@ -1359,13 +1362,39 @@ FAMILIES = {
                   "contexts": [8192, 32768, 65536, 131072, 204800],
                   "local_template": "serve/mistral_nemochonk.jinja",
                   "models": {"MXFP4_MOE": {
-                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights; the only quantization "
-                               "this engine version runs",
-                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9, "vram_beside_gb": 7.2}},
+                      "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights (AtomicChat)",
+                      "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9, "vram_beside_gb": 7.2},
+                             "Q4_K_M": {
+                      "about": "Q4_K/Q6_K routed experts, Q4_K/Q6_K dense weights (AtomicChat; larger than MXFP4_MOE)",
+                      "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF"),
+                      "file": "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-0000{i}-of-00002.gguf",
+                      "shards": 2, "download_gb": 59.1, "ram_gb": 63, "arena_gb": 55.7, "vram_beside_gb": 5.2},
+                             "UD-Q4_K_XL": {
+                      "about": "MXFP4 routed experts, Q8_0 dense weights (Unsloth Dynamic; same memory as MXFP4_MOE)",
+                      "hf": hf("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"),
+                      "file": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-0000{i}-of-00002.gguf",
+                      "shards": 2, "download_gb": 53.4, "ram_gb": 57, "arena_gb": 47.9, "vram_beside_gb": 7.2},
+                             "UD-Q8_K_XL": {
+                      "about": "MXFP4 routed experts, BF16 dense weights (Unsloth Dynamic; larger dense weights)",
+                      "hf": hf("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"),
+                      "file": "UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-0000{i}-of-00002.gguf",
+                      "shards": 2, "download_gb": 58.0, "ram_gb": 62, "arena_gb": 47.9, "vram_beside_gb": 11.0}},
                   "sha256": {"NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf":
                              (31282506496, "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"),
                              "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf":
-                             (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7")}},
+                             (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf":
+                             (49524185280, "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf":
+                             (3858659584, "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"),
+                             "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00001-of-00002.gguf":
+                             (32013085984, "3689ac1bfa0cc400892639db220d08e65f4c95b96ee8d0d87c735c058aa6ec3b"),
+                             "NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-00002-of-00002.gguf":
+                             (27039804640, "4d2c313b970968882139a7ef0d8143dcbee70786821947946eb489b96a8b4299"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf":
+                             (49963182176, "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392"),
+                             "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf":
+                             (8061577568, "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26")}},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its

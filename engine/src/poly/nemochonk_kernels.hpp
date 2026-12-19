@@ -58,6 +58,10 @@ void sqrelu_q8_1(const float* x, void* x_q8, int n, float limit, void* stream);
 void decode_moe_combine_norm_q8(const float* gpu_out, const float* weights, int nc, const float* cpu_out,
                                 const float* norm_w, void* out_q8, int latent, float eps, void* stream);
 
+/// The same combine and rms_norm writing the floating-point latent vector (for a BF16/F32 latent_up projection).
+void decode_moe_combine_norm(const float* gpu_out, const float* weights, int nc, const float* cpu_out,
+                             const float* norm_w, float* out, int latent, float eps, void* stream);
+
 /// Decode MoE epilogue all in one launch: weighted sum of the resident outputs and CPU output, routed RMS norm,
 /// Q8_1 image, latent_up Q8_0 projection and the hc3 wide-residual write of fo + latent_up.  Returns false (nothing
 /// launched) when a condition does not hold; the caller runs the separate steps then.

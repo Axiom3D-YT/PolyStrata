@@ -70,9 +70,12 @@ void nemo_prof_frame(int n) {
     std::memset(p.acc, 0, sizeof(p.acc));
     p.frames = 0;
 }
-constexpr uint32_t kTypeMXFP4 = 39;
 constexpr uint32_t kTypeQ8_0 = 8;
 constexpr int kHc = 3;
+
+/// Matrices of these types read the float activation directly: a Q8_1-only activation helper's output must be
+/// written back to the float buffer before their lin() call.
+bool float_matrix(uint32_t type) { return type == kTypeF32 || type == kTypeBF16; }
 
 /// One launch for several Q8_0 projections sharing one already-quantized input (native_mmvq_many): the same bits
 /// as the separate lin() calls, when every matrix is plain Q8_0 of the same input width.
@@ -376,10 +379,14 @@ void Nemochonk::alloc_caches() {
     }
     if (!gqa_inited_) {
         gqa_inited_ = true;
-        kernels::gemm_iq_i8_allow(kTypeMXFP4, true);
+        bool any_gqa = false;
+        for (const Layer& L : layers_) {
+            kernels::gemm_iq_i8_allow((int) L.gu_type, true);
+            kernels::gemm_iq_i8_allow((int) L.d_type, true);
+            if (gqa_layer_ok(L)) any_gqa = true;
+        }
         const char* pgpu = std::getenv("STRATA_NEMO_PROMPT_GPU");
-        gqa_on_ = kernels::gemm_iq_i8_takes((int) kTypeMXFP4, latent_) &&
-                  kernels::gemm_iq_i8_takes((int) kTypeMXFP4, n_ff_expert_) && !(pgpu && pgpu[0] == '0');
+        gqa_on_ = any_gqa && !(pgpu && pgpu[0] == '0');
         if (gqa_on_ && latent_ > 0 && n_ff_expert_ > 0) {
             const size_t chunk = (size_t) kGpuRouteChunk;
             gqa_xq_in_ = dmalloc(chunk * (size_t) latent_ * 5 / 4 + 256, "nemochonk prompt xq in");
@@ -420,7 +427,7 @@ void Nemochonk::alloc_caches() {
             const int mb = smb && *smb ? std::atoi(smb) : 512;
             size_t stride = 0;
             for (const Layer& L : layers_) {
-                if (L.gu_type == kTypeMXFP4 && L.d_type == kTypeMXFP4 && L.gu2() > 0) {
+                if (gqa_layer_ok(L) && L.gu2() > 0) {
                     const size_t one = (L.gu2() + L.d_bytes + 255) & ~size_t(255);
                     if (one > stride) stride = one;
                 }
@@ -679,8 +686,13 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
     double t0 = prof ? nemo_now_ms() : 0.0;
     lin(B.ffn_up, xn_, h_, n, xq_);
     if (n == 1) {
-        nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_, 16.0f, st_);
-        lin(B.ffn_down, h_, fo_, 1, xq_hid_);
+        if (float_matrix(B.ffn_down.type)) {
+            nemochonk::sqrelu_clamp(h_, h_, n_ff_, 16.0f, st_);
+            lin(B.ffn_down, h_, fo_, 1);
+        } else {
+            nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_, 16.0f, st_);
+            lin(B.ffn_down, h_, fo_, 1, xq_hid_);
+        }
     } else {
         nemochonk::sqrelu_clamp(h_, h_, n * n_ff_, 16.0f, st_);
         lin(B.ffn_down, h_, fo_, n);
@@ -847,70 +859,10 @@ void Nemochonk::route(int il, const float* logits, int32_t, int* ids, float* w, 
     }
 }
 
-void Nemochonk::cpu_experts(const Layer& L, const std::vector<int>& ids, const std::vector<int>& rows,
-                            const std::vector<float>& weights, const float* x_host, float* out_host) {
-    using namespace strata::quant;
-    const Arith arith = default_arith();
-    const DotKernel* dot = dot_kernel(Type::MXFP4, arith);
-    const ActKernel* act = act_kernel(Type::Q8_0, arith);
-    if (!dot || !dot->fn || !act || !act->fn)
-        throw std::runtime_error("nemochonk: no MXFP4/Q8_0 CPU dot kernel on this CPU");
-    const size_t up_row = strata::quant::row_bytes((int) Type::MXFP4, latent_);
-    const size_t down_row = strata::quant::row_bytes((int) Type::MXFP4, n_ff_expert_);
-    const size_t act_row_lat = (size_t) (latent_ / 32) * 34;
-    const size_t act_row_hid = (size_t) (n_ff_expert_ / 32) * 34;
-    constexpr size_t kChunk = 16;
-    std::vector<float> hidden(kChunk * (size_t) n_ff_expert_);
-    std::vector<uint8_t> actq(kChunk * act_row_lat);
-    std::vector<uint8_t> hidq(kChunk * act_row_hid);
-    std::vector<float> job_out(kChunk * (size_t) latent_);
-    for (size_t base = 0; base < ids.size(); base += kChunk) {
-        const int c = (int) std::min(kChunk, ids.size() - base);
-        for (int j = 0; j < c; ++j)
-            act->fn(x_host + (size_t) rows[base + (size_t) j] * (size_t) latent_, actq.data() + (size_t) j * act_row_lat,
-                    latent_);
-        const int gu_tasks = n_ff_expert_ / 32;
-        const auto up_task = [&](int task) {
-            const int j = task / gu_tasks, r0 = (task % gu_tasks) * 32;
-            const int e = ids[base + (size_t) j];
-            const uint8_t* up = L.exp_gate + (size_t) e * L.gu_stride;
-            const uint8_t* aq = actq.data() + (size_t) j * act_row_lat;
-            float* dst = hidden.data() + (size_t) j * (size_t) n_ff_expert_;
-            for (int r = 0; r < 32; ++r) {
-                float s = 0.f;
-                dot->fn(latent_, &s, up + (size_t) (r0 + r) * up_row, aq);
-                const float t = std::tanh(s / 16.0f);
-                const float z = t > 0.f ? t * 16.0f : 0.f;
-                dst[r0 + r] = z * z;
-            }
-        };
-        if (workers_) workers_->run(c * gu_tasks, up_task);
-        else for (int t = 0; t < c * gu_tasks; ++t) up_task(t);
-        for (int j = 0; j < c; ++j)
-            act->fn(hidden.data() + (size_t) j * (size_t) n_ff_expert_, hidq.data() + (size_t) j * act_row_hid,
-                    n_ff_expert_);
-        const int dn_tasks = latent_ / 32;
-        const auto dn_task = [&](int task) {
-            const int j = task / dn_tasks, r0 = (task % dn_tasks) * 32;
-            const int e = ids[base + (size_t) j];
-            const uint8_t* down = L.exp_down + (size_t) e * L.d_bytes;
-            const uint8_t* hq = hidq.data() + (size_t) j * act_row_hid;
-            float* dst = job_out.data() + (size_t) j * (size_t) latent_;
-            for (int r = 0; r < 32; ++r) {
-                float s = 0.f;
-                dot->fn(n_ff_expert_, &s, down + (size_t) (r0 + r) * down_row, hq);
-                dst[r0 + r] = s;
-            }
-        };
-        if (workers_) workers_->run(c * dn_tasks, dn_task);
-        else for (int t = 0; t < c * dn_tasks; ++t) dn_task(t);
-        for (int j = 0; j < c; ++j) {
-            const float w = weights[base + (size_t) j];
-            float* dst = out_host + (size_t) rows[base + (size_t) j] * (size_t) latent_;
-            const float* src = job_out.data() + (size_t) j * (size_t) latent_;
-            for (int d = 0; d < latent_; ++d) dst[d] += w * src[d];
-        }
-    }
+bool Nemochonk::gqa_layer_ok(const Layer& L) const {
+    if (L.gu2() <= 0 || L.d_bytes == 0 || L.u_type != L.gu_type) return false;
+    return kernels::gemm_iq_i8_takes((int) L.gu_type, latent_) &&
+           kernels::gemm_iq_i8_takes((int) L.d_type, n_ff_expert_);
 }
 
 void Nemochonk::moe_ffn(const Block& B, int il, int n) {
@@ -927,8 +879,13 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         dec_tmp_.resize(2 * (size_t) n_expert_);
         const double r0 = pmode ? nemo_now_ms() : 0.0;
         lin(L.sh_up, xn_, h_, 1, xq_);
-        nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
-        lin(L.sh_down, h_, fo_, 1, xq_hid_);
+        if (float_matrix(L.sh_down.type)) {
+            nemochonk::sqrelu_clamp(h_, h_, n_ff_shexp_, 16.0f, st_);
+            lin(L.sh_down, h_, fo_, 1);
+        } else {
+            nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
+            lin(L.sh_down, h_, fo_, 1, xq_hid_);
+        }
         const double w0 = pmode ? nemo_now_ms() : 0.0;
         ck(cudaEventSynchronize((cudaEvent_t) moe_ev_), "moe ready");
         if (pmode) nemo_prof_add(20, nemo_now_ms() - w0);
@@ -1011,14 +968,20 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         const double o0 = pmode ? nemo_now_ms() : 0.0;
         bool fused_epilogue = false;
-        if ((nc > 0 || cpu_any) && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
-            fused_epilogue = nemochonk::decode_moe_combine_latent_hc3(
-                dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
-                fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_, rms_eps_, st_);
-        if (!fused_epilogue && (nc > 0 || cpu_any)) {
-            nemochonk::decode_moe_combine_norm_q8(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
-                                                  fp(B.routed_norm), xq_lat_, latent_, rms_eps_, st_);
-            lin(B.latent_up, latent_out_, h_, 1, xq_lat_);
+        if ((nc > 0 || cpu_any) && float_matrix(B.latent_up.type)) {
+            nemochonk::decode_moe_combine_norm(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
+                                               fp(B.routed_norm), latent_out_, latent_, rms_eps_, st_);
+            lin(B.latent_up, latent_out_, h_, 1);
+        } else {
+            if ((nc > 0 || cpu_any) && B.latent_up.type == kTypeQ8_0 && B.latent_up.scale == 1.0f)
+                fused_epilogue = nemochonk::decode_moe_combine_latent_hc3(
+                    dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr, fp(B.routed_norm), B.latent_up.p, r_, fo_,
+                    fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_, rms_eps_, st_);
+            if (!fused_epilogue && (nc > 0 || cpu_any)) {
+                nemochonk::decode_moe_combine_norm_q8(dec_out_, cw, nc, cpu_any ? lat_cpu_dev_ : nullptr,
+                                                      fp(B.routed_norm), xq_lat_, latent_, rms_eps_, st_);
+                lin(B.latent_up, latent_out_, h_, 1, xq_lat_);
+            }
         }
         decode_wrote_hc3_ = fused_epilogue;
         if (pmode) {
@@ -1067,7 +1030,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
 
     if (n >= 64) {
         // Prompt batch: uncached experts run grouped on the CPU; VRAM-resident experts and a streamed subset of
-        // the hot uncached experts run on the card through the int8/WMMA grouped GEMM (gemm_iq_i8_grouped, MXFP4),
+        // the hot uncached experts run on the card through the int8/WMMA grouped GEMM (gemm_iq_i8_grouped),
         // in route chunks.  The streamed experts are copied from host RAM on a copy thread into a device staging
         // ring while the CPU computes the remaining low-use experts, overlapping PCIe with the CPU work.
         const size_t nl = (size_t) n * (size_t) latent_;
@@ -1077,8 +1040,9 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         ck(cudaMemcpyAsync(lin_h, latent_in_, nl * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "latent input");
         ck(cudaStreamSynchronize(cs(st_)), "latent input");
         const double cp0 = pmode ? nemo_now_ms() : 0.0;
-        const bool use_gpu = gqa_on_ && gqa_desc_ != nullptr && (size_t) n <= gqa_max_prompt_rows_ &&
-                             (L.gu2() % 16) == 0 && (L.d_bytes % 16) == 0;
+        const bool use_gpu = gqa_on_ && gqa_layer_ok(L) && gqa_desc_ != nullptr &&
+                             (size_t) n <= gqa_max_prompt_rows_ && (L.gu2() % 16) == 0 &&
+                             (L.d_bytes % 16) == 0;
         prompt_ce_.clear();
         prompt_ce_.reserve((size_t) n * (size_t) n_used_);
         g_chunks_.clear();
@@ -1342,15 +1306,15 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const float* pos_w = (const float*) (ch + gqa_off_pos_w_);
             const void* wbase = (const void*) pc.base;
             nemochonk::i8_quantize_q8(latent_in_, rtok, latent_, pc.rows, latent_, gqa_xq_in_, st_);
-            if (!kernels::gemm_iq_i8_grouped(kTypeMXFP4, wbase, L.gu_stride, n_ff_expert_, latent_, gqa_xq_in_,
+            if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, gqa_xq_in_,
                                              pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_hid_, n_ff_expert_,
                                              st_, nullptr, at_up))
-                throw std::runtime_error("nemochonk: grouped MXFP4 prompt up failed");
+                throw std::runtime_error("nemochonk: grouped prompt up failed");
             nemochonk::sqrelu_i8_quantize_q8(gqa_hid_, pc.rows, n_ff_expert_, gqa_xq_hid_, 16.0f, st_);
-            if (!kernels::gemm_iq_i8_grouped(kTypeMXFP4, wbase, L.d_bytes, latent_, n_ff_expert_, gqa_xq_hid_, pc.rows,
-                                             bounds, pc.mats, pc.max_rows, nullptr, gqa_delta_, latent_, st_, nullptr,
-                                             at_down))
-                throw std::runtime_error("nemochonk: grouped MXFP4 prompt down failed");
+            if (!kernels::gemm_iq_i8_grouped((int) L.d_type, wbase, L.d_bytes, latent_, n_ff_expert_, gqa_xq_hid_,
+                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_delta_, latent_, st_,
+                                             nullptr, at_down))
+                throw std::runtime_error("nemochonk: grouped prompt down failed");
             nemochonk::gqa_reduce(gqa_delta_, tok_off, pos_idx, pos_w, n, latent_, latent_out_, st_);
         };
         if (n_total_chunks > 0) {
@@ -1452,11 +1416,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
 
     ck(cudaMemsetAsync(latent_out_, 0, (size_t) n * (size_t) latent_ * sizeof(float), cs(st_)), "latent out");
 
-    std::vector<int> cpu_ids, cpu_rows;
-    std::vector<float> cpu_w;
-    cpu_ids.reserve((size_t) n * (size_t) n_used_);
-    cpu_rows.reserve((size_t) n * (size_t) n_used_);
-    cpu_w.reserve((size_t) n * (size_t) n_used_);
+    std::vector<CpuExpert> cpu_jobs;
+    cpu_jobs.reserve((size_t) n * (size_t) n_used_);
     for (int t = 0; t < n; ++t) {
         for (int k = 0; k < n_used_; ++k) {
             const int e = ids[(size_t) t * n_used_ + k];
@@ -1469,26 +1430,31 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 const uint8_t* up = L.slot[(size_t) e];
                 const uint8_t* down = up + L.gu2();
                 kernels::native_quantize_q8_1(latent_in_ + (size_t) t * latent_, xq_lat_, latent_, 1, st_);
-                kernels::native_mmvq(kTypeMXFP4, up, xq_lat_, hid_, latent_, n_ff_expert_, 1, st_);
+                kernels::native_mmvq((int) L.gu_type, up, xq_lat_, hid_, latent_, n_ff_expert_, 1, st_);
                 nemochonk::sqrelu_clamp(hid_, hid_, n_ff_expert_, 16.0f, st_);
                 kernels::native_quantize_q8_1(hid_, xq_hid_, n_ff_expert_, 1, st_);
-                kernels::native_mmvq(kTypeMXFP4, down, xq_hid_, expert_out_, n_ff_expert_, latent_, 1, st_);
+                kernels::native_mmvq((int) L.d_type, down, xq_hid_, expert_out_, n_ff_expert_, latent_, 1, st_);
                 axpy(expert_out_, w, latent_out_ + (size_t) t * latent_, latent_, true, st_);
             } else {
                 ++stats_.cpu_experts;
-                cpu_ids.push_back(e);
-                cpu_rows.push_back(t);
-                cpu_w.push_back(w);
+                CpuExpert c{};
+                c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
+                c.down = L.exp_down + (size_t) e * L.d_bytes;
+                c.weight = w;
+                c.row = t;
+                cpu_jobs.push_back(c);
             }
         }
     }
-    if (!cpu_ids.empty()) {
+    if (!cpu_jobs.empty()) {
         std::vector<float> lin_h((size_t) n * (size_t) latent_);
         ck(cudaMemcpyAsync(lin_h.data(), latent_in_, lin_h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
            "latent input");
         ck(cudaStreamSynchronize(cs(st_)), "latent input");
         std::vector<float> lat_cpu((size_t) n * (size_t) latent_, 0.f);
-        cpu_experts(L, cpu_ids, cpu_rows, cpu_w, lin_h.data(), lat_cpu.data());
+        strata::poly::cpu_experts(*workers_, cpu_jobs.data(), (int) cpu_jobs.size(), n, (int) L.gu_type,
+                                  (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, lin_h.data(), 16.0f, false,
+                                  lat_cpu.data(), nullptr, nullptr, nullptr, 0.f, 0.f, true);
         std::vector<float> lat_dev((size_t) n * (size_t) latent_);
         ck(cudaMemcpyAsync(lat_dev.data(), latent_out_, lat_dev.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
            "latent out");

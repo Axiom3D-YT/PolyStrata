@@ -1,9 +1,9 @@
 // src/poly/nemochonk.hpp - Mistral 5 Nano (NemoChonk 95B-A7B; llama.cpp architecture "nemochonk").
 //
-// Text-only, single-card implementation for MXFP4_MOE GGUFs:
+// Text-only, single-card implementation for NemoChonk GGUFs (MXFP4_MOE experts and other GGUF quantizations).
 //   * 40 blocks: 32 Gated DeltaProduct mixers, 8 full-MQA attention layers, 28 MoE FFNs and 4 dense FFNs;
 //   * three-stream wide residual with per-layer read/write/mix weights;
-//   * latent (768-wide) ungated MXFP4 MoE experts with shortcut routing and one shared expert;
+//   * latent (768-wide) ungated quantized MoE experts with shortcut routing and one shared expert;
 //   * DSA-style top-2048 token-position indexer for the attention layers.
 #pragma once
 
@@ -80,9 +80,8 @@ private:
     void attn_layer(Block& B, int il, int n, int64_t pos);
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
-    void cpu_experts(const Layer& L, const std::vector<int>& ids, const std::vector<int>& rows,
-                     const std::vector<float>& weights, const float* x_host, float* out_host);
     int latent_dim() const { return latent_; }
+    bool gqa_layer_ok(const Layer& L) const;
 
     Dev hc_head_read_;
     std::vector<Block> blocks_;
