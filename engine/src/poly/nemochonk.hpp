@@ -45,6 +45,9 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override { (void) L, (void) il, (void) n; }
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override { (void) src, (void) pos; }
+    void block_rows(int64_t pos, int n) override;
+    void draft_step(int32_t token, int i) override;
+    void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
 
 private:
@@ -84,6 +87,7 @@ private:
 
     void gdp_layer(Block& B, int il, int n);
     void attn_layer(Block& B, int il, int n, int64_t pos);
+    void attn_store_only(Block& B, int n, int64_t pos);
     void attn_basinkv(Block& B, int il, int n, int64_t pos);
     void attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out);
     bool basinkv_on() const { return opt_.basinkv; }

@@ -224,7 +224,8 @@ __global__ void __launch_bounds__(256)
     gdp_recurrence_kernel(const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ vv,
                           const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ dt,
                           const float* __restrict__ ssm_a, float* __restrict__ s, float* __restrict__ out, int rows,
-                          int heads, int dim, int v_dim, int r) {
+                          int heads, int dim, int v_dim, int r, float* __restrict__ snap, size_t snap_stride,
+                          unsigned snaps) {
     const int nw = (int) (blockDim.x / kWarp);
     const int cols_per_block = nw * 2;
     const int cols_per_head = (v_dim + cols_per_block - 1) / cols_per_block;
@@ -297,6 +298,16 @@ __global__ void __launch_bounds__(256)
                     const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
                     out[oat] = o0;
                     if (has1) out[oat + 1] = o1;
+                }
+                if (snap && (snaps & (1u << t))) {
+                    const int slot = __popc(snaps & ((1u << t) - 1u));
+                    float* sd0 = snap + (size_t) slot * snap_stride + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim;
+                    float* sd1 = sd0 + dim;
+#pragma unroll
+                    for (int k = 0; k < PER; ++k) {
+                        sd0[lane + k * kWarp] = c0[k];
+                        if (has1) sd1[lane + k * kWarp] = c1[k];
+                    }
                 }
             }
             __syncthreads();
@@ -1336,16 +1347,17 @@ void l2_norm_rows(float* x, int rows, int width, float eps, float extra_scale, v
 
 void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                     const float* beta, const float* dt_bias, const float* ssm_a, float* state, float* out,
-                    int rows, int heads, int dim, int v_dim, int r, float eps, void* stream) {
+                    int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
+                    float* snap, size_t snap_stride, unsigned snaps) {
     (void) eps;
     const int nw = 8;
     const int cols_per_head = (v_dim + nw * 2 - 1) / (nw * 2);
     const unsigned blocks = (unsigned) (heads * cols_per_head);
     const size_t sh = (size_t) 2 * (size_t) dim * sizeof(float);
-    if (dim == 32) gdp_recurrence_kernel<1><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r);
-    else if (dim == 64) gdp_recurrence_kernel<2><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r);
-    else if (dim == 128) gdp_recurrence_kernel<4><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r);
-    else if (dim == 256) gdp_recurrence_kernel<8><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r);
+    if (dim == 32) gdp_recurrence_kernel<1><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    else if (dim == 64) gdp_recurrence_kernel<2><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    else if (dim == 128) gdp_recurrence_kernel<4><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
+    else if (dim == 256) gdp_recurrence_kernel<8><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r, snap, snap_stride, snaps);
     else throw std::runtime_error("nemochonk gdp_recurrence: unsupported state dim " + std::to_string(dim));
     check_launch("gdp_recurrence");
 }

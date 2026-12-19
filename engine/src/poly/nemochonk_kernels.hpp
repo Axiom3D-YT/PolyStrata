@@ -89,7 +89,8 @@ void layer_norm_q8_decode(const float* x, const float* w, const float* b, float*
 /// beta [rows, r, heads]; state [heads, v_dim, dim]; out [rows, heads * v_dim].
 void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_conv, const float* alpha,
                     const float* beta, const float* dt_bias, const float* ssm_a, float* state, float* out,
-                    int rows, int heads, int dim, int v_dim, int r, float eps, void* stream);
+                    int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
+                    float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0);
 
 /// GDP output gate and norm: y = rms_norm_per_head(o * silu(gate), v_dim, eps) * ssm_norm.
 void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, float* y, int rows, int heads,
