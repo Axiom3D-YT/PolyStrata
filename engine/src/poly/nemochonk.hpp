@@ -31,7 +31,7 @@ protected:
     void load_layer(int il) override;
     void begin_pass() override;
     void on_loaded() override;
-    size_t recurrent_floats() const override { return rec_n_calc_; }
+    size_t recurrent_floats() const override;
     bool snaps_spread() const override { return true; }
     void alloc_caches() override;
     void assign_scratch() override;

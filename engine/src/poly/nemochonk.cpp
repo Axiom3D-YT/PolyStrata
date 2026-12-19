@@ -239,9 +239,18 @@ void Nemochonk::load_geometry() {
     rec_n_calc_ = (size_t) n_gdp_ * (gdp_conv_floats + gdp_state_floats);
 
     // Parallel slots: each sequence has its own state and KV/index caches (Engine binds them a row at a time).
-    if (split_ || !opt_.layer_split.empty()) throw std::runtime_error("nemochonk: --layer-split is not supported yet");
     if (opt_.kv_resident > 0) throw std::runtime_error("nemochonk: --kv-resident is not supported yet");
 #endif
+}
+
+size_t Nemochonk::recurrent_floats() const {
+    const size_t gdp_conv_floats = (size_t) 3 * (size_t) gdp_channels_;
+    const size_t gdp_state_floats = (size_t) gdp_heads_ * (size_t) gdp_v_dim_ * (size_t) gdp_dim_;
+    size_t card_gdp = 0;
+    for (int il = 0; il < n_layer_; ++il) {
+        if (runs(il) && mixer_of_[(size_t) il] == Mixer::kGdp) ++card_gdp;
+    }
+    return card_gdp * (gdp_conv_floats + gdp_state_floats);
 }
 
 void Nemochonk::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
@@ -263,7 +272,7 @@ void Nemochonk::load_layer(int il) {
         return upload(tensor(il, n), blk(il, n), a, b, kAnyMat);
     };
 
-    if (il == 0)
+    if (!next_ && !hc_head_read_.p)
         hc_head_read_ = upload(gg_->find("hc_head_read.weight"), "hc_head_read.weight", kHc, 1, kF32);
     L.attn_norm = f32("attn_norm.weight", n_embd_);
     if (!is_draft) {
@@ -355,7 +364,7 @@ void Nemochonk::alloc_caches() {
     size_t off = 0;
     for (size_t il = 0; il < blocks_.size(); ++il) {
         Block& B = blocks_[il];
-        if (mixer_of_[il] != Mixer::kGdp) continue;
+        if (!runs((int) il) || mixer_of_[il] != Mixer::kGdp) continue;
         const size_t conv_floats = (size_t) 3 * (size_t) gdp_channels_;
         const size_t state_floats = (size_t) gdp_heads_ * (size_t) gdp_v_dim_ * (size_t) gdp_dim_;
         B.state_off = off;
@@ -365,13 +374,14 @@ void Nemochonk::alloc_caches() {
         B.gdp_state = state_ + off;
         off += state_floats;
     }
-    if (off != rec_n_calc_) throw std::logic_error("nemochonk: state offsets disagree with recurrent_floats()");
+    if (off != recurrent_floats()) throw std::logic_error("nemochonk: state offsets disagree with recurrent_floats()");
 
     if (has_attn_) {
         if (basinkv_on()) {
             int basin_idx = 0;
-            for (Block& B : blocks_) {
-                if (B.mixer == Mixer::kAttn) B.basin_layer = basin_idx++;
+            for (size_t il = 0; il < blocks_.size(); ++il) {
+                Block& B = blocks_[il];
+                if (runs((int) il) && B.mixer == Mixer::kAttn) B.basin_layer = basin_idx++;
             }
             if (basin_idx > 0 && basinkvs_.empty()) {
                 BasinKvConfig cfg;
@@ -420,7 +430,7 @@ void Nemochonk::alloc_caches() {
             const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
             const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
             for (size_t il = 0; il < blocks_.size(); ++il) {
-                if (mixer_of_[il] != Mixer::kAttn) continue;
+                if (!runs((int) il) || mixer_of_[il] != Mixer::kAttn) continue;
                 Block& B = blocks_[il];
                 B.k_cache = (uint16_t*) kv_alloc(kv_row, 1);
                 B.v_cache = (uint16_t*) kv_alloc(kv_row, 1);
@@ -611,15 +621,19 @@ std::string Nemochonk::row_format_tag() const {
 }
 
 size_t Nemochonk::card_row_bytes() const {
-    if (!has_attn_) return 0;
+    size_t card_attn = 0;
+    for (size_t il = 0; il < mixer_of_.size(); ++il) {
+        if (runs((int) il) && mixer_of_[il] == Mixer::kAttn) ++card_attn;
+    }
+    if (card_attn == 0) return 0;
     if (basinkv_on()) {
         const BasinKvPool* pool = basinkv_of(0);
         const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
-        return (size_t) n_attn_ * basinkv_packed_row_bytes(n_kv_attn_, head_dim_, hq);
+        return card_attn * basinkv_packed_row_bytes(n_kv_attn_, head_dim_, hq);
     }
     const size_t kv_row = (size_t) n_kv_attn_ * (size_t) head_dim_ * sizeof(uint16_t);
     const size_t idx_row = (size_t) idx_dim_ * sizeof(uint16_t);
-    return (size_t) n_attn_ * (2 * kv_row + idx_row);
+    return card_attn * (2 * kv_row + idx_row);
 }
 
 bool Nemochonk::prepare_save_rows(int64_t end) {
