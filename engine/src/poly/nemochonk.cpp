@@ -14,6 +14,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -21,7 +22,12 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include <cuda_runtime.h>
+#endif
 
 namespace strata::poly {
 
