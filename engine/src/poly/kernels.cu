@@ -4470,7 +4470,12 @@ void idx_score(const float* q, const float* w, const float* pool, float* score, 
 
 void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
                 int64_t pos, int rows, void* stream) {
-    idx_select_kernel<<<rows, IDX_SELECT, 2 * size_t(n_top) * sizeof(uint32_t), cs(stream)>>>(
+    // The block's static shared memory (hist, part, pick) plus two n_top rows: over the 48 KB a launch takes
+    // without an opt-in at a top_k of 2048, so the room is asked for as attend_batch asks for its flash kernels.
+    const size_t smem = 2 * size_t(n_top) * sizeof(uint32_t);
+    const cudaError_t e = cudaFuncSetAttribute(idx_select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if (e != cudaSuccess) throw std::runtime_error(std::string("idx_select: shared memory: ") + cudaGetErrorString(e));
+    idx_select_kernel<<<rows, IDX_SELECT, smem, cs(stream)>>>(
         score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos);
 }
 
