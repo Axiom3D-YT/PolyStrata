@@ -8079,13 +8079,15 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
     }
     const size_t rr = (size_t) cap_rows * (size_t) n_used_;
+    const bool custom_moe = custom_moe_in_head();
+    const size_t rr_buf = custom_moe ? 0 : rr;
     const size_t sizes[] = {
-        rr * 2 * (size_t) n_ff_exp_ * sizeof(float),
-        rr * (size_t) n_ff_exp_ * sizeof(float),
-        rr * (size_t) n_embd_ * sizeof(float),
+        rr_buf * 2 * (size_t) n_ff_exp_ * sizeof(float),
+        rr_buf * (size_t) n_ff_exp_ * sizeof(float),
+        rr_buf * (size_t) n_embd_ * sizeof(float),
         rr * sizeof(float),
-        Mmq::q8_bytes((int64_t) rr, n_embd_),
-        Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+        custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_embd_),
+        custom_moe ? 0 : Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
         prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
         Mmq::q8_bytes(cap_rows, prompt_q_max_),
         two_scratch_ ? cap_batch_floats * sizeof(float) : 0,
