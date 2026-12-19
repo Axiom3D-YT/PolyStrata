@@ -226,59 +226,87 @@ __global__ void __launch_bounds__(256)
                           const float* __restrict__ ssm_a, float* __restrict__ s, float* __restrict__ out, int rows,
                           int heads, int dim, int v_dim, int r) {
     const int nw = (int) (blockDim.x / kWarp);
-    const int cols_per_head = (v_dim + nw - 1) / nw;
+    const int cols_per_block = nw * 2;
+    const int cols_per_head = (v_dim + cols_per_block - 1) / cols_per_block;
     const int h = (int) blockIdx.x / cols_per_head;
-    const int j = ((int) blockIdx.x % cols_per_head) * nw + (int) (threadIdx.x / kWarp);
+    const int j0 = ((int) blockIdx.x % cols_per_head) * cols_per_block + (int) (threadIdx.x / kWarp) * 2;
+    const int j1 = j0 + 1;
     const int lane = (int) threadIdx.x & (kWarp - 1);
-    if (h >= heads || j >= v_dim) return;
+    if (h >= heads || j0 >= v_dim) return;
+    const bool has1 = j1 < v_dim;
     extern __shared__ float sh[];
     float* qs = sh;                  // dim
     float* ks = sh + dim;            // dim, reused per update
 
     const size_t k_row = (size_t) heads * dim;
     const size_t v_row = (size_t) heads * v_dim;
-    const size_t b_row = (size_t) heads * r;
-    float* col = s + ((size_t) h * v_dim + (size_t) j) * (size_t) dim;
-    float c[PER];
+    float* col0 = s + ((size_t) h * v_dim + (size_t) j0) * (size_t) dim;
+    float* col1 = col0 + dim;
+    float c0[PER], c1[PER];
 #pragma unroll
-    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * kWarp];
+    for (int k = 0; k < PER; ++k) {
+        c0[k] = col0[lane + k * kWarp];
+        c1[k] = has1 ? col1[lane + k * kWarp] : 0.0f;
+    }
 
     for (int t = 0; t < rows; ++t) {
         for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
             qs[i] = qn[(size_t) t * k_row + (size_t) h * dim + i];
         __syncthreads();
-        const float g0 = expf(softplusf(alpha[(size_t) t * heads + h] + dt[h]) * ssm_a[h]);
+        float g0 = 0.0f;
+        if (lane == 0) g0 = expf(softplusf(alpha[(size_t) t * heads + h] + dt[h]) * ssm_a[h]);
+        g0 = __shfl_sync(0xffffffffu, g0, 0);
         for (int u = 0; u < r; ++u) {
             for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x)
                 ks[i] = kn[((size_t) t * r + (size_t) u) * k_row + (size_t) h * dim + i];
             __syncthreads();
             const float decay = u == 0 ? g0 : 1.0f;
-            const float bt = 1.0f / (1.0f + expf(-beta[((size_t) t * r + (size_t) u) * heads + h]));
-            float sk = 0.0f;
+            float bt = 0.0f;
+            if (lane == 0)
+                bt = 1.0f / (1.0f + expf(-beta[((size_t) t * r + (size_t) u) * heads + h]));
+            bt = __shfl_sync(0xffffffffu, bt, 0);
+            float sk0 = 0.0f, sk1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < PER; ++k) {
                 const int i = lane + k * kWarp;
-                sk += c[k] * decay * ks[i];
+                sk0 += c0[k] * decay * ks[i];
+                sk1 += c1[k] * decay * ks[i];
             }
-            sk = warp_sum(sk);
-            const float v = vv[((size_t) t * r + (size_t) u) * v_row + (size_t) h * v_dim + (size_t) j];
-            const float d = (v - sk) * bt;
-            float o = 0.0f;
+            sk0 = warp_sum(sk0);
+            sk1 = warp_sum(sk1);
+            const size_t vat = ((size_t) t * r + (size_t) u) * v_row + (size_t) h * v_dim + (size_t) j0;
+            const float v0 = vv[vat];
+            const float v1 = has1 ? vv[vat + 1] : 0.0f;
+            const float d0 = (v0 - sk0) * bt;
+            const float d1 = (v1 - sk1) * bt;
+            float o0 = 0.0f, o1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < PER; ++k) {
                 const int i = lane + k * kWarp;
-                c[k] = c[k] * decay + ks[i] * d;
-                if (u == r - 1) o += c[k] * qs[i];
+                c0[k] = c0[k] * decay + ks[i] * d0;
+                c1[k] = c1[k] * decay + ks[i] * d1;
+                if (u == r - 1) {
+                    o0 += c0[k] * qs[i];
+                    o1 += c1[k] * qs[i];
+                }
             }
             if (u == r - 1) {
-                o = warp_sum(o);
-                if (lane == 0) out[(size_t) t * v_row + (size_t) h * v_dim + (size_t) j] = o;
+                o0 = warp_sum(o0);
+                o1 = warp_sum(o1);
+                if (lane == 0) {
+                    const size_t oat = (size_t) t * v_row + (size_t) h * v_dim + (size_t) j0;
+                    out[oat] = o0;
+                    if (has1) out[oat + 1] = o1;
+                }
             }
             __syncthreads();
         }
     }
 #pragma unroll
-    for (int k = 0; k < PER; ++k) col[lane + k * kWarp] = c[k];
+    for (int k = 0; k < PER; ++k) {
+        col0[lane + k * kWarp] = c0[k];
+        if (has1) col1[lane + k * kWarp] = c1[k];
+    }
 }
 
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ o, const float* __restrict__ gate,
@@ -726,6 +754,33 @@ __global__ void i8_quantize_q8_kernel(const float* __restrict__ x, const int32_t
     const int nw = (int) (blockDim.x >> 5), nb = K / 32;
     for (int b = warp; b < nb; b += nw) {
         const float v = src[(size_t) b * 32 + (size_t) lane];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float scale = amax / 127.0f;
+        const float dhalf = __half2float(__float2half(scale));
+        float code = 0.0f;
+        if (amax != 0.0f) {
+            code = nearbyintf(v * (127.0f / amax));
+            code = fminf(127.0f, fmaxf(-127.0f, code));
+        }
+        q[(size_t) row * (size_t) K + (size_t) b * 32 + (size_t) lane] = (uint8_t) (int8_t) (int) code;
+        if (lane == 0) d[(size_t) row * (size_t) nb + (size_t) b] = dhalf;
+    }
+}
+
+__global__ void sqrelu_i8_quantize_q8_kernel(const float* __restrict__ x, long long rows, int K,
+                                             uint8_t* __restrict__ q, float* __restrict__ d, float limit) {
+    const long long row = (long long) blockIdx.y * gridDim.x + blockIdx.x;
+    if (row >= rows) return;
+    const float* src = x + row * (long long) K;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int nw = (int) (blockDim.x >> 5), nb = K / 32;
+    for (int b = warp; b < nb; b += nw) {
+        const float xi = src[(size_t) b * 32 + (size_t) lane];
+        const float t = tanhf(xi / limit);
+        const float z = t > 0.0f ? t * limit : 0.0f;
+        const float v = z * z;
         float amax = fabsf(v);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -1253,7 +1308,7 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream) {
     (void) eps;
     const int nw = 8;
-    const int cols_per_head = (v_dim + nw - 1) / nw;
+    const int cols_per_head = (v_dim + nw * 2 - 1) / (nw * 2);
     const unsigned blocks = (unsigned) (heads * cols_per_head);
     const size_t sh = (size_t) 2 * (size_t) dim * sizeof(float);
     if (dim == 32) gdp_recurrence_kernel<1><<<blocks, 256, sh, (cudaStream_t) stream>>>(q_norm, k_norm, v_conv, alpha, beta, dt_bias, ssm_a, state, out, rows, heads, dim, v_dim, r);
@@ -1303,6 +1358,16 @@ void i8_quantize_q8(const float* x, const int32_t* ids, long long ld, int rows, 
     const dim3 grid(gx, (unsigned) ((rows + (int) gx - 1) / (int) gx));
     i8_quantize_q8_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, ids, ld, rows, K, q, d);
     check_launch("i8_quantize_q8");
+}
+
+void sqrelu_i8_quantize_q8(const float* x, int rows, int K, void* xq, float limit, void* stream) {
+    if (rows <= 0) return;
+    uint8_t* q = (uint8_t*) xq;
+    float* d = (float*) (q + (size_t) rows * (size_t) K);
+    const unsigned gx = (unsigned) (rows < 32768 ? rows : 32768);
+    const dim3 grid(gx, (unsigned) ((rows + (int) gx - 1) / (int) gx));
+    sqrelu_i8_quantize_q8_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, rows, K, q, d, limit);
+    check_launch("sqrelu_i8_quantize_q8");
 }
 
 void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, const float* w, int n_tokens,

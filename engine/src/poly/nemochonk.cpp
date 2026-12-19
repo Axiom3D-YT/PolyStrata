@@ -944,6 +944,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             if (e < 0 || e >= n_expert_ || w == 0.f) continue;
             const size_t ui = (size_t) il * (size_t) n_expert_ + (size_t) e;
             if (ui < use_.size()) ++use_[ui];
+            if (n_swap_ > 0 && ui < recent_.size()) recent_[ui] += 1.f;
             if (L.slot[(size_t) e]) {
                 cid[nc] = e;
                 cw[nc] = w;
@@ -1345,8 +1346,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                              pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_hid_, n_ff_expert_,
                                              st_, nullptr, at_up))
                 throw std::runtime_error("nemochonk: grouped MXFP4 prompt up failed");
-            nemochonk::sqrelu_clamp(gqa_hid_, gqa_hid_, pc.rows * n_ff_expert_, 16.0f, st_);
-            nemochonk::i8_quantize_q8(gqa_hid_, nullptr, n_ff_expert_, pc.rows, n_ff_expert_, gqa_xq_hid_, st_);
+            nemochonk::sqrelu_i8_quantize_q8(gqa_hid_, pc.rows, n_ff_expert_, gqa_xq_hid_, 16.0f, st_);
             if (!kernels::gemm_iq_i8_grouped(kTypeMXFP4, wbase, L.d_bytes, latent_, n_ff_expert_, gqa_xq_hid_, pc.rows,
                                              bounds, pc.mats, pc.max_rows, nullptr, gqa_delta_, latent_, st_, nullptr,
                                              at_down))

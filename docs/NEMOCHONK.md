@@ -53,6 +53,11 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   squared-ReLU quantization, and fuses the MoE weighted sum, routed norm, latent projection and hyper-connection
   write. The shortcut MoE router and latent projection are queued before the mixer so CPU experts overlap with the
   card's mixer and shared expert.
+- Decode tracks the recent routed uses of each expert and enables the engine's expert swaps (default 64 at a time,
+  `--expert-swaps 0` keeps the split chosen at load). An uncached expert used often is uploaded into the slot of a
+  cached expert used less, so the VRAM share rises during an answer instead of staying at the profile's initial
+  placement. The prompt path fuses squared-ReLU clamp with its int8 activation quantization, and the GDP recurrence
+  computes two value columns a warp with the decay and beta gates computed once a warp.
 - `STRATA_POLY_CPU_X2=0`, `STRATA_CPU_PROFILE=1`, `STRATA_NEMO_DECODE_STATS=1` and `STRATA_NEMO_PROFILE=1` (or `2`
   for host timings only) are profiling/debug switches used while tuning this path.
 
@@ -82,7 +87,14 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   - 116,229-token prompt at 256K context (`--max-context 262144 --kv-whole`): 139,752 ms (**831.7 tokens/s**
     prefill), 327 tokens generated in 6,109 ms (**53.5 tokens/s** decode). The expert cache held 2,273 of 14,336
     routed experts (7.08 GiB) with 251 MiB of VRAM free after the prompt.
-- Greedy 16-token outputs of the previous engine binary and the optimized build match on the real model; short
-  OpenAI chat requests with reasoning, streaming, a tool call and a tool-result round trip answered correctly.
+- Expert swaps: on the RX 9070 XT 16 GB with the 5.5 GiB expert cache and `--threads 16`, a 160-token answer went
+  from 19.5% to 48.8% routed experts served from VRAM (1,947 swaps) and from **49.2** to **56.3 tokens/s**
+  (+14%) with the same prompt and options. The prompt path (`4,582` tokens) stayed at about **1,280 tokens/s**
+  (old 1,279-1,285, new 1,280-1,287; one outlier 1,158). `--prompt-batch 2048` raised the 4,582-token prompt to
+  1,329-1,347 tokens/s but leaves fewer experts in VRAM, so the default stays 1,024.
+- With `--expert-swaps 0` and a fixed 1,700-expert cache, greedy tokens match the previous engine binary on
+  1,006-token prompts; expert swaps move some experts between the GPU and CPU sums, as in the other `strata-poly`
+  engines, so `--expert-swaps 0` keeps the loaded split bit-identical. Short OpenAI chat requests with reasoning,
+  streaming, a tool call and a tool-result round trip answered correctly.
 - Server tests cover the template, the parser and the `tekken-num3` digit groups.
 - Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.

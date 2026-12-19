@@ -105,6 +105,10 @@ void idx_score_f16(const float* q, const float* w, const uint16_t* keys, float* 
 /// ids), codes K bytes a row, FP32 scales (the half-rounded block scale) K/32 floats a row after the codes.
 void i8_quantize_q8(const float* x, const int32_t* ids, long long ld, int rows, int K, void* xq, void* stream);
 
+/// Fused squared-ReLU clamp and prompt i8 Q8 activation quantization: the same bits as sqrelu_clamp() then
+/// i8_quantize_q8() for `rows` contiguous rows of K values (no ids).
+void sqrelu_i8_quantize_q8(const float* x, int rows, int K, void* xq, float limit, void* stream);
+
 /// Prompt resident-expert epilogue: for each token t, out[t] += sum over its routes (off[t]..off[t+1]) of
 /// w[i] * delta[idx[i]] (delta rows of `latent` floats).
 void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, const float* w, int n_tokens,

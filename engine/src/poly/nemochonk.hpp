@@ -41,7 +41,6 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override { (void) src, (void) pos; }
     bool custom_moe_in_head() const override { return true; }
-    int default_swaps() const override { return 0; }
 
 private:
     enum class Mixer { kNone = 0, kGdp, kAttn };
