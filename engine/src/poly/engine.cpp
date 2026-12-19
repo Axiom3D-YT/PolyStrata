@@ -5581,9 +5581,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
 #endif
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
+    const bool nemochonk = name == "nemochonk";
     if (o.basinkv) {
-        if (!qwen35 && !qwen4 && !inkling)
-            throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 models in v1; this is a '" +
+        if (!qwen35 && !qwen4 && !inkling && !nemochonk)
+            throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 / nemochonk models in v1; this is a '" +
                                      name + "' model");
         if (!basinkv_gpu_available())
             throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA, HIP, or Metal)");
@@ -5603,8 +5604,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         (void) basinkv_parse_index_mode(o.basinkv_index);
         (void) basinkv_parse_host_quant(o.basinkv_kv_quant);
         const BasinHotQuant hot_q = basinkv_parse_hot_quant(o.basinkv_hot_quant);
-        if (inkling && hot_q == BasinHotQuant::kQ8_0)
-            throw std::runtime_error("--basinkv-hot-quant q8_0 is not yet supported on Inkling 2");
+        if ((inkling || nemochonk) && hot_q == BasinHotQuant::kQ8_0)
+            throw std::runtime_error("--basinkv-hot-quant q8_0 is not yet supported on " + name);
         if (!std::isfinite(o.basinkv_alpha) || (o.basinkv_alpha >= 0.f && o.basinkv_alpha > 1.f))
             throw std::runtime_error("--basinkv-alpha must be < 0 (auto) or in [0, 1]");
         if (!std::isfinite(o.basinkv_beta) || o.basinkv_beta < 0.f)

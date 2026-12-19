@@ -8,6 +8,7 @@
 #pragma once
 
 #include "cpu_experts.hpp"
+#include "basinkv.hpp"
 #include "engine.hpp"
 
 #include <cstdint>
@@ -20,7 +21,8 @@ public:
     ~Nemochonk() override;
     bool sees() const override { return true; }
     size_t card_row_bytes() const override;
-    std::string row_format_tag() const override { return "nemochonk-fp16kv-gdr-v1"; }
+    std::string row_format_tag() const override;
+    bool prepare_save_rows(int64_t end) override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
 
@@ -67,6 +69,7 @@ private:
         // Full attention + indexer
         Dev wq_a, wk_a, wv_a, wo_a;
         Dev idx_k, idx_q_norm, idx_q_norm_b, idx_q_b, idx_k_norm, idx_k_norm_b, idx_proj;
+        int basin_layer = -1;
         uint16_t* k_cache = nullptr;   ///< [max_context, 256] fp16
         uint16_t* v_cache = nullptr;   ///< [max_context, 256] fp16
         uint16_t* idx_keys = nullptr;  ///< [max_context, 128] fp16
@@ -81,6 +84,13 @@ private:
 
     void gdp_layer(Block& B, int il, int n);
     void attn_layer(Block& B, int il, int n, int64_t pos);
+    void attn_basinkv(Block& B, int il, int n, int64_t pos);
+    void attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out);
+    bool basinkv_on() const { return opt_.basinkv; }
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
     int latent_dim() const { return latent_; }
@@ -170,6 +180,14 @@ private:
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
+
+    // BasinKV (opt_.basinkv): replaces flat FP16 K/V/idx caches with hot VRAM slab + compressed host pool.
+    std::shared_ptr<BasinKvBlockStore> basin_store_;
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
+    float *part_out_ = nullptr, *part_ml_ = nullptr, *awork_ = nullptr, *basin_score_ = nullptr;
+    size_t basin_score_floats_ = 0;
+    int basin_stage_rows_ = 2048, basin_chunk_ = 256;
 };
 
 }  // namespace strata::poly
