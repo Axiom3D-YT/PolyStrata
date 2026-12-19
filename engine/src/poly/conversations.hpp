@@ -132,6 +132,7 @@ struct CacheOptions {
     int auto_prefix_slots = 4;     ///< automatically captured shared prefixes at most
     int64_t auto_prefix_min = 256; ///< minimum prefix length in tokens to auto-pin
     bool radix_prefix = false;     ///< opt-in dynamic Radix fork-point checkpointing, hot-node promotion, and extra_marks
+    bool allow_vision_tokens = false; ///< allow deterministic negative vision token IDs in prefix/disk caches
     int64_t radix_fork_min = 128;  ///< minimum additional matched tokens (best_lcp - resumed_at) to arm a fork-point checkpoint
     std::function<bool(size_t)> admit;                 ///< whether the host can spare this many bytes; unset: it can
     std::function<bool(size_t)> auto_prefix_admit;     ///< host RAM admission gate for auto-prefix capture; unset: admit
@@ -1045,7 +1046,7 @@ public:
         const Slot& s = cur();
         if (at < 1 || len(s) < at) return 0;
         for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return 0;
+            if (!o_.allow_vision_tokens && s.seq[(size_t) i] < 0) return 0;
         const std::vector<const Checkpoint*> marks = prefix_marks(s, at);
         if (marks.empty()) return 0;
         const uint64_t n = (uint64_t) at;
@@ -1058,7 +1059,7 @@ public:
         const Slot& s = cur();
         if (at < 1 || len(s) < at) return false;
         for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return false;
+            if (!o_.allow_vision_tokens && s.seq[(size_t) i] < 0) return false;
         const std::vector<const Checkpoint*> marks = prefix_marks(s, at);
         if (marks.empty()) return false;
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
@@ -1126,7 +1127,7 @@ public:
         const Slot& s = cur();
         if (at < 1 || len(s) < at) return false;
         for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return false;
+            if (!o_.allow_vision_tokens && s.seq[(size_t) i] < 0) return false;
         const std::vector<const Checkpoint*> marks = prefix_marks(s, at);
         if (marks.empty()) return false;
 
@@ -1402,7 +1403,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (name.empty() || tokens.empty() || disk_path.empty()) return false;
         for (int32_t t : tokens)
-            if (t < 0) return false;
+            if (!o_.allow_vision_tokens && t < 0) return false;
         unpin_named(name);
         clear_duplicate_pinned_disk_path_locked(disk_path, name);
         const int64_t n = (int64_t) tokens.size();
@@ -1534,7 +1535,7 @@ public:
         Slot& s = cur();
         if (len(s) < at) return Restored::other;
         for (int64_t i = 0; i < at; ++i)
-            if (s.seq[(size_t) i] < 0) return Restored::other;
+            if (!o_.allow_vision_tokens && s.seq[(size_t) i] < 0) return Restored::other;
         prune_dead_cow_locked();
         for (PinnedEntry& p : pinned_) {
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
@@ -1646,7 +1647,7 @@ public:
         if (at < o_.auto_prefix_min) return false;
         if (!disk_marks.empty() && !valid_disk_prefix_marks(disk_marks, at)) return false;
         for (int32_t t : tokens)
-            if (t < 0) return false;
+            if (!o_.allow_vision_tokens && t < 0) return false;
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
         if (approx_bytes > budget) return false;
         for (const PinnedEntry& p : pinned_)
@@ -1845,7 +1846,7 @@ public:
             return false;
         if (mark_positions.back() != (int64_t) tokens.size()) return false;
         for (int32_t t : tokens)
-            if (t < 0) return false;
+            if (!o_.allow_vision_tokens && t < 0) return false;
         const int64_t last_mark = mark_positions.back();
         upsert_disk_conv_locked(key, std::move(tokens), std::min<int64_t>(prompt, last_mark),
                                 std::move(mark_positions), std::move(disk_path), /*pending=*/false);
@@ -2088,7 +2089,7 @@ public:
             if (e_.pos() != end) return false;
         }
         for (int32_t t : tokens)
-            if (t < 0) return false;
+            if (!o_.allow_vision_tokens && t < 0) return false;
 
         bool any_ok = false;
         const int64_t legacy_min = std::max<int64_t>(o_.park_min, 1);
@@ -3404,7 +3405,7 @@ private:
         const int64_t n = len(s);
         if (n < o_.park_min || n < 1 || !at_end(s) || saved(s) != n) return false;
         for (int32_t t : s.seq)
-            if (t < 0) return false;
+            if (!o_.allow_vision_tokens && t < 0) return false;
         const auto marks = conv_marks_to_save(s, required_marks);
         if (marks.empty() || marks.size() > kConvMaxMarks || marks.back()->pos != n) return false;
 
@@ -3473,7 +3474,7 @@ private:
     bool spill_current_to_disk_sync(const Slot& s, int64_t end) {
         if (!o_.spill_disk_conv_direct || end < o_.park_min || end < 1 || len(s) < end) return false;
         for (int64_t i = 0; i < end; ++i)
-            if (s.seq[(size_t) i] < 0) return false;
+            if (!o_.allow_vision_tokens && s.seq[(size_t) i] < 0) return false;
         const auto marks = conv_marks_to_save(s);
         if (marks.empty() || marks.size() > kConvMaxMarks || marks.back()->pos != end) return false;
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
@@ -3584,7 +3585,7 @@ private:
             return spill_current_to_disk_sync(s, end);
         }
         for (int64_t i = 0; i < n; ++i)
-            if (s.seq[(size_t) i] < 0) return false;
+            if (!o_.allow_vision_tokens && s.seq[(size_t) i] < 0) return false;
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
         const int64_t from = saved(s);
         if (from > n) return false;
@@ -5287,7 +5288,7 @@ private:
             return false;
         }
         for (int64_t i = 0; i < end; ++i)
-            if (tokens[(size_t) i] < 0) return false;
+            if (!o_.allow_vision_tokens && tokens[(size_t) i] < 0) return false;
 
         // If every row [0..end) and checkpoint at `end` are already in RAM, flush purely from RAM
         // without touching `e_` (safe even when `e_.pos() < end`).

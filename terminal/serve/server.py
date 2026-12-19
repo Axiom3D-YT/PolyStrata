@@ -4122,8 +4122,8 @@ class StrataEngine:
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
             k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
-            k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
-            k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+            k0 += self.prefix_key(eff_sampling, ids)
+            k0 += self.extra_marks_key(eff_sampling, ids)
             return k0
 
         keys0 = _build_keys0(sampling)
@@ -5313,8 +5313,8 @@ class StrataEngine:
                     {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
                     hy4=hy4, split=split)
                 + ("" if hy4 else self.turn_key(ids))
-                + ("" if embeddings else self.prefix_key(sampling, ids))
-                + ("" if embeddings else self.extra_marks_key(sampling, ids)))
+                + self.prefix_key(sampling, ids)
+                + self.extra_marks_key(sampling, ids))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -11398,28 +11398,7 @@ class Service:
                                        else [self.vision.encode(src) for src in images])
                         finally:
                             self.last_image_at = time.time()
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
-            # that writes the marker alone (Gemma 4's) leaves nothing to tell the two by: the first ones are the
-            # images, and the model's own tokens go around each image's rows here, as llama.cpp puts them.
-            literal = self.tok.encode(mark, parse_special=False)
-            begin, end = ([one(around[0])] if around[0] else [], [one(around[1])] if around[1] else []) if around else ([], [])
-            out, k = [], 0
-            for j, t in enumerate(ids):
-                if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                    if k == len(encoded):
-                        raise ValueError("the prompt and its images do not match")
-                    out += begin + [pad] * encoded[k][1] + end
-                    k += 1
-                elif t == pad:
-                    out += literal
-                else:
-                    out.append(t)
-            if k != len(encoded):
-                raise ValueError("the prompt and its images do not match")
-            ids = out
+            ids = self._expand_image_pads(ids, [n for _, n in encoded], exact=True)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -11512,11 +11491,12 @@ class Service:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         if cache_marks_out is not None:
             cache_marks_out.clear()
-            if raw_bps and not has_any_images and not truncated:
+            if raw_bps and not truncated:
                 cache_marks_out.extend(
                     self.resolve_anthropic_cache_marks(
                         anthropic_req, messages, tools, kwargs, ids,
-                        has_images=False, breakpoints=raw_bps,
+                        has_images=has_any_images, breakpoints=raw_bps,
+                        image_counts=[n for _, n in encoded] if images else None,
                     )
                 )
         if conv_digest:
@@ -11687,13 +11667,46 @@ class Service:
                     out.append(nbp)
         return out
 
+    def _expand_image_pads(self, raw_ids: list[int], image_counts: list[int], *, exact: bool = True) -> list[int]:
+        """Expand template image-pad markers in `raw_ids` using `image_counts` per image in prompt order."""
+        mark, before, around = self.image_marks
+
+        def one(text):
+            return self.tok.encode(text, parse_special=True)[0]
+
+        pad, start = one(mark), one(before) if before else None
+        literal = self.tok.encode(mark, parse_special=False)
+        begin, end = ([one(around[0])] if around[0] else [], [one(around[1])] if around[1] else []) if around else ([], [])
+        out, k = [], 0
+        for j, t in enumerate(raw_ids):
+            if t == pad and (k < len(image_counts) if start is None else j > 0 and raw_ids[j - 1] == start):
+                if k == len(image_counts):
+                    if exact:
+                        raise ValueError("the prompt and its images do not match")
+                    return raw_ids
+                out += begin + [pad] * image_counts[k] + end
+                k += 1
+            elif t == pad:
+                out += literal
+            else:
+                out.append(t)
+        if exact and k != len(image_counts):
+            raise ValueError("the prompt and its images do not match")
+        return out
+
     def resolve_anthropic_cache_marks(self, req, messages, tools, kwargs, ids, has_images=False,
-                                      breakpoints: list[dict] | None = None) -> list[int]:
+                                      breakpoints: list[dict] | None = None,
+                                      image_counts: list[int] | None = None) -> list[int]:
         """Resolve explicit Anthropic `cache_control: {"type": "ephemeral", ...}` breakpoints to sorted token
         positions in `ids` (`1 <= pos < len(ids) - 1`, up to 4 deepest positions).  Never fails a request on
         template refusals."""
-        if has_images or not isinstance(req, dict) or not ids or len(ids) < 3:
+        if not isinstance(req, dict) or not ids or len(ids) < 3:
             return []
+        _ = has_images
+        def _expand_head(head_ids: list[int] | None) -> list[int] | None:
+            if head_ids and image_counts:
+                return self._expand_image_pads(head_ids, image_counts, exact=False)
+            return head_ids
         bps = (breakpoints if breakpoints is not None
                else anthropic_cache_breakpoints(req, messages, has_tools=bool(tools)))
         if not bps:
@@ -11803,7 +11816,7 @@ class Service:
                             if k == sys_end:
                                 pos = self._system_turn_end(ids)
                     if head:
-                        pos = self._lcp_len(head, ids)
+                        pos = self._lcp_len(_expand_head(head), ids)
             elif kind == "message_chars":
                 i = bp.get("message")
                 chars = bp.get("chars")
@@ -11827,7 +11840,7 @@ class Service:
                             except ValueError:
                                 head = None
                         if head:
-                            pos = self._lcp_len(head, ids)
+                            pos = self._lcp_len(_expand_head(head), ids)
             if isinstance(pos, int) and 1 <= pos < n_ids - 1:
                 marks.append(pos)
         if not marks:
@@ -12868,7 +12881,7 @@ class Service:
                         prefix_at = None
                         extra_marks: list[int] = []
                         eng_info = getattr(self.engine, "info", None)
-                        if (not emb and isinstance(eng_info, dict)
+                        if (isinstance(eng_info, dict)
                                 and getattr(self.engine, "hy4_engine", False) is not True):
                             want_prefix = (eng_info.get("prefix_at") == 1
                                            and int(eng_info.get("shared_prefix_mib") or 0) > 0)

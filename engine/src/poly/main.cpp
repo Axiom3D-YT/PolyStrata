@@ -928,6 +928,7 @@ struct Session {
                                    const std::shared_ptr<RamPolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
+        o.allow_vision_tokens = true;
         o.available = [&e]() { return e.effective_host_avail_bytes(); };
         o.admit = [&e, floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
             const auto avail = e.effective_host_avail_bytes();
@@ -5933,7 +5934,7 @@ int serve(Session& ss) {
                 pp_chunk_t0 = Clock::now();
                 pp_prev_at = 0;
                 std::function<void()> capture_prefix;
-                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     capture_prefix = [&]() {
                       try {
@@ -6026,7 +6027,7 @@ int serve(Session& ss) {
                 }
                 ss.kept.mark_cur_ephemeral(req_ephemeral);
                 if (!req_ephemeral && ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
-                    pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
+                    prefix_at > 0 && prefix_at < n) {
                     (void) ss.kept.pin_auto_prefix(prefix_at);
                 }
                 pictures.release_views();
