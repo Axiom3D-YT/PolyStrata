@@ -1,9 +1,8 @@
 # Mistral 5 Nano (NemoChonk)
 
-**Status: experimental.** The `strata-poly` engine has a text-only implementation for Mistral 5 Nano (NemoChonk
-95B-A7B Preview, GGUF architecture `nemochonk`). It has been checked on a tiny synthetic fixture and on real
-53.4-59.1 GB AtomicChat and Unsloth files on an RX 9070 XT 16 GB. Keep this page in step with what has actually been
-run.
+**Status: experimental.** The `strata-poly` engine reads Mistral 5 Nano (NemoChonk 95B-A7B Preview, GGUF architecture
+`nemochonk`) text and pictures. It has been checked on a tiny synthetic fixture and on real 53.4-59.1 GB AtomicChat and
+Unsloth files on an RX 9070 XT 16 GB. Keep this page in step with what has actually been run.
 
 ## What the model is
 
@@ -17,6 +16,14 @@ NemoChonk is a hybrid model of 40 blocks. Each block starts with one of two mixe
 Hidden state is three residual streams joined by per-layer read/write/mix weights. Every block has a dense or expert
 FFN, or no FFN: 28 MoE blocks, 4 dense blocks and 8 mixer-only blocks. The MoE blocks have 512 experts, top-10 plus
 one shared expert, a 768-value latent, 4,096-value expert hidden size and squared-ReLU with a tanh clamp of 16.
+
+Pictures use Mistral's Pixtral (patch-merge) vision encoder in the 3.4 GB BF16 mmproj: 30 blocks, width 2048,
+16 heads of 128, patch 14, RMS norms, separate q/k/v/o projections, 2D RoPE (adjacent pairs; the first half of a head
+turned by the row with even frequencies, the second by the column with odd frequencies), a SiLU-gated FFN, a final
+RMS norm, a 2x2 patch merger (channel-major im2col), and a two-layer tanh-GELU projector to 3072. Each merged row
+gets a `[IMG_BREAK]` row after it except the last. A prompt image is one `[IMG]` marker in the model's chat template:
+the encoder's rows (merged patches and `[IMG_BREAK]` rows) stand in its place, followed by the text model's
+`[IMG_END]` token.
 
 The server handles the model's `[THINK]...[/THINK]` reasoning and `[TOOL_CALLS]name[ARGS]{json}` tool calls. The
 `tekken-num3` pre-tokenizer splits numbers into right-aligned groups of three digits. Setup bundles the model's full
@@ -40,9 +47,15 @@ chat template because AtomicChat's GGUF carries a shorter template without tools
 Setup writes `strata-nemochonk-<size>.json` and its start script. Other NemoChonk GGUFs can be run with
 `--custom-gguf` or `--gguf-dir` when every tensor is a type the engine's kernels read (MXFP4, Q8_0, BF16, F32, F16 and
 the K/IQ quantizations the quant layer and `gemm_iq_i8_grouped` cover); an unreadable type is refused at load with the
-tensor named. Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--max-context` overrides it. 64K takes
-about 0.8 GB of attention-cache VRAM in fp16; 200K takes about 2.4 GB. A 256K context (`--max-context 262144`) has
-also been run on the 16 GB card below.
+tensor named.
+
+Images are on by default (`--vision yes`; `--vision no` turns them off): setup also downloads the 3.4 GB
+`mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` and writes the CPU picture reader into the config. The Pixtral tower
+runs on the CPU in this version (`vision_cpu_only`), so `--vision gpu` uses the CPU reader with a warning. On an
+RX 9070 XT 16 GB the default is the CPU reader anyway; the encoder is elastic and stops after 120 s without a picture.
+Setup offers 8K, 32K, 64K (the default), 128K and 200K contexts; `--max-context` overrides it. 64K takes about 0.8 GB
+of attention-cache VRAM in fp16; 200K takes about 2.4 GB. A 256K context (`--max-context 262144`) has also been run on
+the 16 GB card below.
 
 On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny fixture ran on an RX 9070 XT
 (`gfx1201`) with ROCm.
@@ -71,12 +84,21 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   cached expert used less, so the VRAM share rises during an answer instead of staying at the profile's initial
   placement. The prompt path fuses squared-ReLU clamp with its int8 activation quantization, and the GDP recurrence
   computes two value columns a warp with the decay and beta gates computed once a warp.
+- Pictures: `tools/vision/own` reads the mmproj geometry (`vit_geometry.cpp`, projector `pixtral`), prepares the
+  picture exactly as mtmd's dynamic-size preprocessor (bicubic with padding, 8 to 1,024 merged tokens), and runs the
+  tower on the CPU (`vit_cpu.cpp`). The reader returns merged patch rows and `[IMG_BREAK]` rows as one SVE1 record;
+  the server replaces each `[IMG]` in the prompt with that many pad rows followed by `[IMG_END]`, and the engine's
+  ordinary `Image` row path feeds them to `strata-poly`. NemoChonk has no position table or RoPE on text positions, so
+  picture rows are ordinary positions in the sequence.
 - `STRATA_POLY_CPU_X2=0`, `STRATA_CPU_PROFILE=1`, `STRATA_NEMO_DECODE_STATS=1` and `STRATA_NEMO_PROFILE=1` (or `2`
   for host timings only) are profiling/debug switches used while tuning this path.
 
 ## Limits of this build
 
-- Text only. No image tower, no MTP draft block, no snapshots and no repeated-text window (`--window 1`).
+- The Pixtral vision tower runs on the CPU only in this version. `strata-vision --gpu` refuses its 128-value heads
+  and the server falls back to the CPU reader; the model's encoder therefore takes seconds per picture rather than a
+  fraction of a second. Setup marks the family `vision_cpu_only`.
+- No MTP draft block, no snapshots and no repeated-text window (`--window 1`).
 - One sequence and one card: `--batch`, `--layer-split` and `--draft-model` are refused.
 - Quantized tensors must use a type the selected kernels cover. The engine runs the MXFP4_MOE, Q4_K_M, UD-Q4_K_XL and
   UD-Q8_K_XL files, and each layer's expert type is used by `native_mmvq`, `cpu_experts` and (for prompt batches)
@@ -124,5 +146,17 @@ On Linux with an AMD card, `strata-poly` is compiled with HIP. The engine's tiny
   mixes IQ2_XS/IQ2_XXS/IQ3_XXS experts across layers with Q6_K dense weights. DMix answered `4` both with the normal
   HIP cache and grouped prompt path and with `--no-gpu-experts` (all experts on CPU, with `STRATA_POLY_CPU_IQ8` on
   and off).
-- Server tests cover the template, the parser and the `tekken-num3` digit groups.
-- Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs and contexts beyond 256K.
+- Vision preprocessing matches llama.cpp's mtmd bit for bit on `tiny_64x48.png` (112x84, 4x3 merged), `odd_333x333.png`
+  (336x336, 12x12) and `shapes.png` (644x392, 23x14). The CPU tower's SVE1 output against mtmd's own encoding on the
+  CPU: `tiny_64x48.png` (14 rows) global cosine 0.999980, smallest token cosine 0.999900; `odd_333x333.png` (155 rows)
+  global cosine 0.997906, mean token cosine 0.997857. Most of the gap is the vision model's sensitivity to BF16
+  rounding: llama.cpp computes each matrix product with BF16 activation rounding while this CPU tower uses F32
+  activations by default (opt-in `STRATA_VIT_REF_ROUND=1` performs BF16 rounding; with it the global cosine is
+  0.998247, token minimum 0.917030).
+- An OpenAI chat request with `shapes.png` (640x400) to the live server on the RX 9070 XT with the CPU vision reader
+  answered: "A red circle, blue square, and green triangle appear above the black text “STRATA 42” on a white
+  background." (314 prompt tokens including the picture rows and `[IMG_END]`). Text requests continue to work after
+  the picture.
+- Server tests cover the template (including the `[IMG]` marker), the parser, the picture-row expansion with
+  `[IMG_END]`, and the `tekken-num3` digit groups.
+- Not yet run: Windows, macOS, multi-GPU, CUDA builds/runs, the Pixtral tower on a GPU, and contexts beyond 256K.

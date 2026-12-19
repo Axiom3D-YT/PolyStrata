@@ -185,6 +185,68 @@ bool inkling2v_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     return true;
 }
 
+// Mistral's Pixtral tower (llama.cpp's mtmd clip_graph_pixtral and the patch_merge projector of Mistral Small 3.1 / NemoChonk):
+// a ViT with RMS norms (v.pre_ln, ln1, ln2), separate q / k / v / o projections without biases, a 2D RoPE on q and k (adjacent pairs;
+// the first half of a head by the row, the second by the column; interleaved frequencies), a SiLU-gated FFN without biases and a final
+// RMS norm.  The 2x2 patch merger gathers each channel's 2x2 square in channel-major order (ggml's im2col) through mm.patch_merger,
+// then mm.1 / tanh-GELU / mm.2 project to out_dim; when v.token_embd.img_break exists its row goes after every row of merged tokens
+// but the last.  Pictures of 8 to 1,024 merged tokens, sides a multiple of patch * merge.
+bool pixtral_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
+    gg.get_f32("clip.rope.freq_base", g.rope_theta);
+    g.norm = NormKind::RMSNorm;
+    g.act = ActKind::Silu;
+    g.fused_qkv = false;
+    g.gated_ffn = true;
+    g.patch_taps = 1;
+    g.pre_ln = true;
+    g.min_tokens = 8;
+    g.max_tokens = 1024;
+    if (gg.tensor("v.patch_embd.bias")) { err = "a pixtral patch embedding with a bias, which this tower does not read"; return false; }
+    if (gg.tensor("v.position_embd.weight")) { err = "a pixtral tower with a learned position table, which this tower does not read"; return false; }
+    if (gg.tensor("v.post_ln.weight")) { err = "a pixtral tower with a post norm, which this tower does not read"; return false; }
+    const int64_t W = g.width, F = g.ffn;
+    if (!shape_is(gg, "v.patch_embd.weight", {g.patch, g.patch, 3, W}, err)) return false;
+    if (!shape_is(gg, "v.pre_ln.weight", {W}, err)) return false;
+    if (gg.tensor("v.pre_ln.bias")) { err = "a pixtral pre norm with a bias, which this tower does not read"; return false; }
+    if (!shape_is(gg, "mm.input_norm.weight", {W}, err)) return false;
+    if (gg.tensor("mm.input_norm.bias")) { err = "a pixtral input norm with a bias, which this tower does not read"; return false; }
+    auto no_bias = [&](const std::string& name) {
+        if (!gg.tensor(name)) return true;
+        err = "the pixtral tower has " + name + ", which this tower does not read";
+        return false;
+    };
+    for (int il = 0; il < g.layers; ++il) {
+        for (const char* n : {"ln1", "ln2"}) {
+            if (!shape_is(gg, blk(il, n, "weight"), {W}, err)) return false;
+            if (!no_bias(blk(il, n, "bias"))) return false;
+        }
+        for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+            if (!shape_is(gg, blk(il, n, "weight"), {W, W}, err)) return false;
+            if (!no_bias(blk(il, n, "bias"))) return false;
+        }
+        if (!shape_is(gg, blk(il, "ffn_gate", "weight"), {W, F}, err) || !shape_is(gg, blk(il, "ffn_up", "weight"), {W, F}, err) ||
+            !shape_is(gg, blk(il, "ffn_down", "weight"), {F, W}, err))
+            return false;
+        for (const char* n : {"ffn_gate", "ffn_up", "ffn_down"})
+            if (!no_bias(blk(il, n, "bias"))) return false;
+    }
+    g.merger_in = (int) (W * g.merge * g.merge);
+    const GgufTensorInfo* pm = gg.tensor("mm.patch_merger.weight");
+    if (!pm || pm->ne.size() != 2 || pm->ne[0] != g.merger_in)
+        { err = "the pixtral tower's mm.patch_merger.weight is missing or not [width * merge^2, hidden]"; return false; }
+    g.patch_merger_out = (int) pm->ne[1];
+    if (!no_bias("mm.patch_merger.bias")) return false;
+    const GgufTensorInfo* m1 = gg.tensor("mm.1.weight");
+    if (!m1 || m1->ne.size() != 2 || m1->ne[0] != g.patch_merger_out)
+        { err = "the pixtral tower's mm.1.weight is missing or not [merge width, hidden]"; return false; }
+    g.merger_hidden = (int) m1->ne[1];
+    if (!shape_is(gg, "mm.2.weight", {g.merger_hidden, g.out_dim}, err)) return false;
+    if (!no_bias("mm.1.bias") || !no_bias("mm.2.bias")) return false;
+    g.img_break = gg.tensor("v.token_embd.img_break") != nullptr;
+    if (g.img_break && !shape_is(gg, "v.token_embd.img_break", {g.out_dim}, err)) return false;
+    return true;
+}
+
 }  // namespace
 
 bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
@@ -222,6 +284,7 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (g.projector == "gemma4v") return gemma4_from_gguf(gg, g, err);
     if (g.minicpmv()) return minicpmv47_from_gguf(gg, g, err);
     if (g.inkling()) return inkling2v_from_gguf(gg, g, err);
+    if (g.pixtral()) return pixtral_from_gguf(gg, g, err);
 
     // the layer layout, from which tensors exist
     g.fused_qkv = gg.tensor(blk(0, "attn_qkv", "weight")) != nullptr;
@@ -275,6 +338,15 @@ bool vit_geometry_qwen(const VitGeometry& g, std::string& why) {
 }
 
 bool vit_geometry_supported(const VitGeometry& g, std::string& why) {
+    if (g.pixtral()) {
+        if (g.norm != NormKind::RMSNorm) { why = "pixtral without RMS norms"; return false; }
+        if (g.act != ActKind::Silu) { why = "a pixtral activation other than SiLU"; return false; }
+        if (!g.gated_ffn || g.fused_qkv || !g.pre_ln || g.patch_taps != 1) { why = "a pixtral layer layout this tower does not read"; return false; }
+        if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary turns half a head by each coordinate)"; return false; }
+        if (g.merge < 1 || g.patch_merger_out <= 0 || g.merger_hidden <= 0 ||
+            g.merger_in != g.width * g.merge * g.merge) { why = "no usable patch merger"; return false; }
+        return true;
+    }
     if (g.projector == "gemma4v") {
         if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary turns half a head by each coordinate)"; return false; }
         if (g.pool < 1) { why = "no pool size"; return false; }

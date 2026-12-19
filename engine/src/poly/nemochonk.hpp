@@ -1,6 +1,6 @@
 // src/poly/nemochonk.hpp - Mistral 5 Nano (NemoChonk 95B-A7B; llama.cpp architecture "nemochonk").
 //
-// Text-only, single-card implementation for NemoChonk GGUFs (MXFP4_MOE experts and other GGUF quantizations).
+// Text and pictures, single-card implementation for NemoChonk GGUFs (MXFP4_MOE experts and other GGUF quantizations).
 //   * 40 blocks: 32 Gated DeltaProduct mixers, 8 full-MQA attention layers, 28 MoE FFNs and 4 dense FFNs;
 //   * three-stream wide residual with per-layer read/write/mix weights;
 //   * latent (768-wide) ungated quantized MoE experts with shortcut routing and one shared expert;
@@ -18,6 +18,7 @@ namespace strata::poly {
 class Nemochonk final : public Engine {
 public:
     ~Nemochonk() override;
+    bool sees() const override { return true; }
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;

@@ -218,6 +218,72 @@ int main(int argc, char** argv) {
         std::remove(tmp.c_str());
     }
 
+    // --- 1b. a tiny Pixtral geometry (header only: 2 layers, width 8, 2 heads of 4, patch 2, merge 2) ---
+    {
+        W w;
+        struct T { std::string name; std::vector<int64_t> ne; };
+        std::vector<T> ts = {
+            {"v.patch_embd.weight", {2, 2, 3, 8}}, {"v.pre_ln.weight", {8}}, {"mm.input_norm.weight", {8}},
+            {"mm.patch_merger.weight", {32, 8}}, {"mm.1.weight", {8, 12}}, {"mm.2.weight", {12, 12}},
+            {"v.token_embd.img_break", {12}},
+        };
+        for (int il = 0; il < 2; ++il) {
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            ts.push_back({p + "ln1.weight", {8}});
+            ts.push_back({p + "ln2.weight", {8}});
+            for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"}) ts.push_back({p + n + ".weight", {8, 8}});
+            ts.push_back({p + "ffn_gate.weight", {8, 16}});
+            ts.push_back({p + "ffn_up.weight", {8, 16}});
+            ts.push_back({p + "ffn_down.weight", {16, 8}});
+        }
+        w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(ts.size()); w.put<uint64_t>(16);
+        auto str_kv = [&](const char* k, const char* v) { w.str(k); w.put<uint32_t>(8); w.str(v); };
+        auto bool_kv = [&](const char* k, bool v) { w.str(k); w.put<uint32_t>(7); w.put<uint8_t>(v ? 1 : 0); };
+        auto u32_kv = [&](const char* k, uint32_t v) { w.str(k); w.put<uint32_t>(4); w.put<uint32_t>(v); };
+        auto f32_kv = [&](const char* k, float v) { w.str(k); w.put<uint32_t>(6); w.put<float>(v); };
+        auto arr3_kv = [&](const char* k, float a, float b, float c) {
+            w.str(k); w.put<uint32_t>(9); w.put<uint32_t>(6); w.put<uint64_t>(3); w.put<float>(a); w.put<float>(b); w.put<float>(c);
+        };
+        str_kv("general.architecture", "clip");
+        bool_kv("clip.has_vision_encoder", true);
+        str_kv("clip.projector_type", "pixtral");
+        u32_kv("clip.vision.block_count", 2);
+        u32_kv("clip.vision.embedding_length", 8);
+        u32_kv("clip.vision.attention.head_count", 2);
+        u32_kv("clip.vision.feed_forward_length", 16);
+        u32_kv("clip.vision.patch_size", 2);
+        u32_kv("clip.vision.projection_dim", 12);
+        u32_kv("clip.vision.spatial_merge_size", 2);
+        u32_kv("clip.vision.image_size", 8);
+        f32_kv("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+        arr3_kv("clip.vision.image_mean", 0.48145467f, 0.4578275f, 0.40821072f);
+        arr3_kv("clip.vision.image_std", 0.26862955f, 0.26130258f, 0.2757771f);
+        bool_kv("clip.use_silu", true);
+        f32_kv("clip.rope.freq_base", 10000.0f);
+        uint64_t off = 0;
+        for (const T& t : ts) {
+            w.str(t.name); w.put<uint32_t>((uint32_t) t.ne.size());
+            int64_t n = 1;
+            for (int64_t d : t.ne) { w.put<uint64_t>((uint64_t) d); n *= d; }
+            w.put<uint32_t>(GT_F32); w.put<uint64_t>(off);
+            off += (uint64_t) n * 4;
+        }
+        while (w.b.size() % 32) w.b.push_back(0);
+        w.b.resize(w.b.size() + (size_t) off, 0);
+        FILE* fp = std::fopen(tmp.c_str(), "wb");
+        CHECK(fp != nullptr);
+        if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
+        Gguf g;
+        std::string err, why;
+        VitGeometry pg;
+        CHECK(g.open(tmp, err) && vit_geometry_from_gguf(g, pg, err));
+        CHECK(pg.pixtral() && pg.layers == 2 && pg.width == 8 && pg.heads == 2 && pg.head_dim == 4 && pg.ffn == 16);
+        CHECK(pg.patch == 2 && pg.merge == 2 && pg.out_dim == 12 && pg.merger_in == 32);
+        CHECK(pg.patch_merger_out == 8 && pg.merger_hidden == 12 && pg.img_break && pg.pre_ln && pg.gated_ffn);
+        CHECK(vit_geometry_supported(pg, why));
+        std::remove(tmp.c_str());
+    }
+
     // --- 2. real mmproj files given on the command line ---
     for (int a = 1; a < argc; ++a) {
         Gguf g;
@@ -231,10 +297,17 @@ int main(int argc, char** argv) {
                     geo.patch, geo.merge, geo.pos_grid, geo.image_size, geo.out_dim, (double) geo.eps, geo.patch_taps, geo.deepstack.size(),
                     sup ? "yes" : "no", sup ? "" : ": ", sup ? "" : why.c_str());
         CHECK(sup);
-        CHECK(geo.layers == 27 && geo.width == 1152 && geo.heads == 16 && geo.head_dim == 72 && geo.ffn == 4304);
-        CHECK(geo.patch == 16 && geo.merge == 2 && geo.pos_grid == 48 && geo.patch_taps == 2);
-        CHECK(geo.out_dim == 2560 || geo.out_dim == 2048);
-        CHECK(geo.merger_in == 4608 && geo.merger_hidden == 4608);
+        if (geo.pixtral()) {
+            CHECK(geo.layers == 30 && geo.width == 2048 && geo.heads == 16 && geo.head_dim == 128 && geo.ffn == 6144);
+            CHECK(geo.patch == 14 && geo.merge == 2 && geo.out_dim == 3072);
+            CHECK(geo.merger_in == 8192 && geo.patch_merger_out == 2048 && geo.merger_hidden == 3072);
+            CHECK(geo.img_break);
+        } else {
+            CHECK(geo.layers == 27 && geo.width == 1152 && geo.heads == 16 && geo.head_dim == 72 && geo.ffn == 4304);
+            CHECK(geo.patch == 16 && geo.merge == 2 && geo.pos_grid == 48 && geo.patch_taps == 2);
+            CHECK(geo.out_dim == 2560 || geo.out_dim == 2048);
+            CHECK(geo.merger_in == 4608 && geo.merger_hidden == 4608);
+        }
     }
 
     std::printf(g_fail ? "strata-vision-own-test: %d FAILED\n" : "strata-vision-own-test: ok\n", g_fail);

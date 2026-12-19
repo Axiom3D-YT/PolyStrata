@@ -52,6 +52,11 @@ struct InkLayer {     // inkling2v: LayerNorms, q / k / v / o with biases, layer
     Mat q, k, v, o, up, down;
 };
 
+struct PixLayer {     // pixtral: RMS norm weights, separate q / k / v / o, SiLU-gated FFN, no biases
+    std::vector<float> ln1, ln2;
+    Mat q, k, v, o, gate, up, down;
+};
+
 // y = x / sqrt(mean(x^2) + eps) (* w), ggml_rms_norm's order: the sum in double, the scale in float
 void rms_row(const float* x, float* y, int n, const float* w, float eps) {
     double s = 0.0;
@@ -80,6 +85,9 @@ struct VitCpu::Impl {
     Mat ds_up, ds_down, mm_up, mm_down;
     std::vector<InkLayer> ilayers;            // inkling2v
     std::vector<float> cls, pre_w, pre_b;     // inkling2v: the CLS row (its embedding plus its position) and the first norm
+    std::vector<PixLayer> players;            // pixtral
+    std::vector<float> pix_pre_w, pix_in_norm, pix_img_break;   // pixtral: pre / merger norms and the [IMG_BREAK] row
+    Mat pix_pm, pix_mm1, pix_mm2;             // pixtral: patch merger and the GELU projector
     std::unique_ptr<Team> team;
     int team_threads = 0;
     bool use_accel = false;
@@ -296,6 +304,8 @@ struct VitCpu::Impl {
     bool encode_minicpmv(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     bool load_inkling(const Gguf& gg, std::string& err);
     bool encode_inkling(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    bool load_pixtral(const Gguf& gg, std::string& err);
+    bool encode_pixtral(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 };
 
 VitCpu::VitCpu() : impl_(new Impl()) {}
@@ -318,6 +328,7 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
     if (g.projector == "gemma4v") return m.load_gemma4(gg, err);
     if (g.minicpmv()) return m.load_minicpmv(gg, err);
     if (g.inkling()) return m.load_inkling(gg, err);
+    if (g.pixtral()) return m.load_pixtral(gg, err);
     // the patch embedding: the two temporal taps summed (a still picture is fed to both), kept float32 (a small matrix)
     {
         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
@@ -367,10 +378,11 @@ int vit_cpu_round_kind(int weight_kind, const char* env) {
 bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     Impl& m = *impl_;
     const VitGeometry& g = m.g;
-    if (g.projector == "gemma4v" || g.minicpmv() || g.inkling()) {
-        if (m.glayers.empty() && m.mlayers.empty() && m.ilayers.empty()) { err = "the tower is not loaded"; return false; }
+    if (g.projector == "gemma4v" || g.minicpmv() || g.inkling() || g.pixtral()) {
+        if (m.glayers.empty() && m.mlayers.empty() && m.ilayers.empty() && m.players.empty()) { err = "the tower is not loaded"; return false; }
         const int nth = threads > 0 ? threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
         if (!m.team || m.team_threads != nth) { m.team.reset(new Team(nth)); m.team_threads = nth; }
+        if (g.pixtral()) return m.encode_pixtral(img, rows, nx, ny, err);
         if (g.inkling()) return m.encode_inkling(img, rows, nx, ny, err);
         return g.minicpmv() ? m.encode_minicpmv(img, rows, nx, ny, err) : m.encode_gemma4(img, rows, nx, ny, err);
     }
@@ -1174,6 +1186,206 @@ bool VitCpu::Impl::encode_inkling(const PreparedImage& img, std::vector<float>& 
     }
     nx = ox;
     ny = oy;
+    return true;
+}
+
+}  // namespace strata_vit
+
+namespace strata_vit {
+
+bool VitCpu::Impl::load_pixtral(const Gguf& gg, std::string& err) {
+    {   // the patch embedding, float32 (a small matrix), no bias
+        const GgufTensorInfo* t = gg.tensor("v.patch_embd.weight");
+        if (!t) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+        patch_w.kind = 0;
+        patch_w.rows = g.width;
+        patch_w.cols = 3 * g.patch * g.patch;
+        patch_w.f32.resize((size_t) t->nelem());
+        if (!gg.read_f32(*t, patch_w.f32.data(), err)) return false;
+    }
+    if (!read_f(gg, "v.pre_ln.weight", pix_pre_w, err) || !read_f(gg, "mm.input_norm.weight", pix_in_norm, err) ||
+        !read_m(gg, "mm.patch_merger.weight", pix_pm, err) || !read_m(gg, "mm.1.weight", pix_mm1, err) ||
+        !read_m(gg, "mm.2.weight", pix_mm2, err))
+        return false;
+    if (g.img_break && !read_f(gg, "v.token_embd.img_break", pix_img_break, err)) return false;
+    players.assign((size_t) g.layers, PixLayer{});
+    for (int il = 0; il < g.layers; ++il) {
+        PixLayer& L = players[(size_t) il];
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        if (!read_f(gg, p + "ln1.weight", L.ln1, err) || !read_f(gg, p + "ln2.weight", L.ln2, err) ||
+            !read_m(gg, p + "attn_q.weight", L.q, err) || !read_m(gg, p + "attn_k.weight", L.k, err) ||
+            !read_m(gg, p + "attn_v.weight", L.v, err) || !read_m(gg, p + "attn_out.weight", L.o, err) ||
+            !read_m(gg, p + "ffn_gate.weight", L.gate, err) || !read_m(gg, p + "ffn_up.weight", L.up, err) ||
+            !read_m(gg, p + "ffn_down.weight", L.down, err))
+            return false;
+    }
+    act_round = vit_cpu_round_kind(players.empty() ? 0 : players[0].q.kind, std::getenv("STRATA_VIT_REF_ROUND"));
+    return true;
+}
+
+// Pixtral's tower (llama.cpp's mtmd clip_graph_pixtral / Mistral's patch_merge projector).  Patches in raster order (row t is the patch at
+// column t % pw, row t / pw), RMS norm before the layers, then per layer RMS norm, separate q / k / v, a 2D rotary on q and k (adjacent
+// pairs: the first half of a head by the row and the second by the column, the first half's frequencies even and the second's odd), global
+// attention scaled by 1 / sqrt(head_dim), o, the residual, RMS norm, SiLU(gate) * up, down, the residual.  Then the input RMS norm and the
+// 2x2 patch merger: ggml's im2col gathers a channel's 2x2 patches in (ky, kx) order, channel after channel, mm.patch_merger projects them,
+// then mm.1, the tanh GELU and mm.2 project to the model's width.  The [IMG_BREAK] embedding follows every merged row but the last when the
+// file has one; the rows come out in prompt order and are reported as one line (nx = rows, ny = 1).
+bool VitCpu::Impl::encode_pixtral(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn, K = g.merge;
+    if (players.empty()) { err = "the tower is not loaded"; return false; }
+    if (HD > 128 || HD % 4 != 0) { err = "this head size is not handled by the CPU tower"; return false; }
+    if (img.w <= 0 || img.h <= 0 || img.w % (P * K) != 0 || img.h % (P * K) != 0) {
+        err = "the picture size is not a multiple of patch * merge";
+        return false;
+    }
+    const int pw = img.w / P, ph = img.h / P, N = pw * ph;
+    const CpuOps& o = *ops;
+    const int nth = team->size();
+    std::vector<std::vector<float>> scratch((size_t) nth, std::vector<float>((size_t) kKC * 2 * o.NR));
+    const int R = std::min(N, kRowsChunk);
+    const float eps = g.eps, kq_scale = 1.0f / std::sqrt((float) HD);
+
+    // patch embedding in raster order, no bias
+    const int K0 = 3 * P * P;
+    std::vector<float> x((size_t) N * D);
+    {
+        std::vector<float> A((size_t) R * K0);
+        const size_t plane = (size_t) img.w * img.h;
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            rows_par(rn, [&](int i) {
+                const int t = r0 + i, py = t / pw, px = t % pw;
+                float* a = &A[(size_t) i * K0];
+                for (int c = 0; c < 3; ++c)
+                    for (int ky = 0; ky < P; ++ky)
+                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P],
+                                    (size_t) P * sizeof(float));
+            });
+            linear(patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, nullptr, false, scratch);
+        }
+    }
+    rows_par(N, [&](int t) { rms_row(&x[(size_t) t * D], &x[(size_t) t * D], D, pix_pre_w.data(), eps); });
+
+    // 2D rotary tables: pair j of each half (dims 2j, 2j+1 in that half); the first half by the row with even frequencies,
+    // the second by the column with odd frequencies (ggml_rope's normal pairs as build_rope_2d(..., interleave_freq = true) calls)
+    const int half = HD / 2, quarter = HD / 4;
+    std::vector<float> inv_e((size_t) quarter), inv_o((size_t) quarter);
+    for (int j = 0; j < quarter; ++j) {
+        inv_e[(size_t) j] = std::pow(g.rope_theta, -4.0f * (float) j / (float) HD);
+        inv_o[(size_t) j] = std::pow(g.rope_theta, -(4.0f * (float) j + 2.0f) / (float) HD);
+    }
+    std::vector<float> rc((size_t) ph * quarter), rs((size_t) ph * quarter), cc((size_t) pw * quarter), cs((size_t) pw * quarter);
+    for (int p = 0; p < ph; ++p)
+        for (int j = 0; j < quarter; ++j) {
+            const float a = (float) p * inv_e[(size_t) j];
+            rc[(size_t) p * quarter + j] = std::cos(a);
+            rs[(size_t) p * quarter + j] = std::sin(a);
+        }
+    for (int p = 0; p < pw; ++p)
+        for (int j = 0; j < quarter; ++j) {
+            const float a = (float) p * inv_o[(size_t) j];
+            cc[(size_t) p * quarter + j] = std::cos(a);
+            cs[(size_t) p * quarter + j] = std::sin(a);
+        }
+    auto rope = [&](float* h, int t) {
+        const float* c1 = &rc[(size_t) (t / pw) * quarter];
+        const float* s1 = &rs[(size_t) (t / pw) * quarter];
+        const float* c2 = &cc[(size_t) (t % pw) * quarter];
+        const float* s2 = &cs[(size_t) (t % pw) * quarter];
+        for (int j = 0; j < quarter; ++j) {
+            float& a0 = h[2 * j];
+            float& a1 = h[2 * j + 1];
+            const float x0 = a0, x1 = a1;
+            a0 = x0 * c1[j] - x1 * s1[j];
+            a1 = x0 * s1[j] + x1 * c1[j];
+            float& b0 = h[half + 2 * j];
+            float& b1 = h[half + 2 * j + 1];
+            const float y0 = b0, y1 = b1;
+            b0 = y0 * c2[j] - y1 * s2[j];
+            b1 = y0 * s2[j] + y1 * c2[j];
+        }
+    };
+
+    const size_t slack = 256, D3 = (size_t) 3 * D;
+    std::vector<float> qkv((size_t) N * D3 + slack, 0.0f), ctx((size_t) N * D), hbuf((size_t) R * D), tmp((size_t) R * D);
+    std::vector<float> gb((size_t) R * F), ub((size_t) R * F);
+    const int Np = (N + 63) / 64 * 64, OD = (HD + 15) / 16 * 16, QB = kQBDefault;
+    std::vector<float> KT((size_t) H * HD * Np, 0.0f), VP((size_t) H * N * HD + slack, 0.0f);
+    std::vector<std::vector<float>> sscr((size_t) nth, std::vector<float>((size_t) QB * kTK + (size_t) QB * OD + 2 * QB));
+    for (const PixLayer& L : players) {
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            rows_par(rn, [&](int i) { rms_row(&x[(size_t) (r0 + i) * D], &hbuf[(size_t) i * D], D, L.ln1.data(), eps); });
+            round_inplace(hbuf.data(), (size_t) rn * D, act_round);
+            float* dst = qkv.data() + (size_t) r0 * D3;
+            linear(L.q, hbuf.data(), (size_t) D, rn, dst, D3, 0, nullptr, false, scratch);
+            linear(L.k, hbuf.data(), (size_t) D, rn, dst + D, D3, 0, nullptr, false, scratch);
+            linear(L.v, hbuf.data(), (size_t) D, rn, dst + 2 * (size_t) D, D3, 0, nullptr, false, scratch);
+        }
+        rows_par(N, [&](int t) {
+            float* row = qkv.data() + (size_t) t * D3;
+            for (int h = 0; h < H; ++h) {
+                rope(row + (size_t) h * HD, t);
+                rope(row + D + (size_t) h * HD, t);
+            }
+            for (int i = 0; i < D; ++i) row[i] *= kq_scale;
+        });
+        attention(qkv.data(), N, ctx.data(), KT, VP, sscr);
+        round_inplace(ctx.data(), ctx.size(), act_round);
+        for (int r0 = 0; r0 < N; r0 += R) {      // x += o(ctx); x += down(silu(gate(LN2 x)) * up(LN2 x))
+            const int rn = std::min(R, N - r0);
+            linear(L.o, ctx.data() + (size_t) r0 * D, (size_t) D, rn, x.data() + (size_t) r0 * D, (size_t) D, 2, nullptr, false, scratch);
+            rows_par(rn, [&](int i) { rms_row(&x[(size_t) (r0 + i) * D], &hbuf[(size_t) i * D], D, L.ln2.data(), eps); });
+            round_inplace(hbuf.data(), (size_t) rn * D, act_round);
+            linear(L.gate, hbuf.data(), (size_t) D, rn, gb.data(), (size_t) F, 0, nullptr, false, scratch);
+            linear(L.up, hbuf.data(), (size_t) D, rn, ub.data(), (size_t) F, 0, nullptr, false, scratch);
+            rows_par(rn, [&](int i) {
+                float* a = &gb[(size_t) i * F];
+                const float* u = &ub[(size_t) i * F];
+                for (int j = 0; j < F; ++j) a[j] = a[j] / (1.0f + std::exp(-a[j])) * u[j];
+            });
+            round_inplace(gb.data(), (size_t) rn * F, act_round);
+            linear(L.down, gb.data(), (size_t) F, rn, x.data() + (size_t) r0 * D, (size_t) D, 2, nullptr, false, scratch);
+        }
+    }
+
+    // input RMS norm, then the 2x2 merger: channel-major gather of each 2x2 square, mm.patch_merger, mm.1, GELU, mm.2
+    rows_par(N, [&](int t) { rms_row(&x[(size_t) t * D], &x[(size_t) t * D], D, pix_in_norm.data(), eps); });
+    const int ox = pw / K, oy = ph / K, M = ox * oy, Kin = K * K * D, Pout = g.patch_merger_out, Hid = g.merger_hidden, O = g.out_dim;
+    std::vector<float> merged((size_t) M * O, 0.0f);
+    const int RM = std::max(1, std::min(M, (int) std::max<size_t>(1, ((size_t) 128 << 20) / (sizeof(float) * (size_t) (Kin + Pout + Hid + O)))));
+    std::vector<float> cat((size_t) RM * Kin), pm((size_t) RM * Pout), proj((size_t) RM * Hid), out((size_t) RM * O);
+    for (int r0 = 0; r0 < M; r0 += RM) {
+        const int rn = std::min(RM, M - r0);
+        rows_par(rn, [&](int i) {
+            const int m = r0 + i, by = m / ox, bx = m % ox;
+            float* dst = &cat[(size_t) i * Kin];
+            for (int d = 0; d < D; ++d)
+                for (int ky = 0; ky < K; ++ky)
+                    for (int kx = 0; kx < K; ++kx)
+                        dst[(size_t) d * K * K + (size_t) ky * K + (size_t) kx] =
+                            x[((size_t) (by * K + ky) * pw + (size_t) (bx * K + kx)) * D + (size_t) d];
+        });
+        linear(pix_pm, cat.data(), (size_t) Kin, rn, pm.data(), (size_t) Pout, 0, nullptr, false, scratch);
+        round_inplace(pm.data(), (size_t) rn * Pout, act_round);
+        linear(pix_mm1, pm.data(), (size_t) Pout, rn, proj.data(), (size_t) Hid, 0, nullptr, true, scratch);
+        round_inplace(proj.data(), (size_t) rn * Hid, act_round);
+        linear(pix_mm2, proj.data(), (size_t) Hid, rn, out.data(), (size_t) O, 0, nullptr, false, scratch);
+        std::memcpy(&merged[(size_t) r0 * O], out.data(), sizeof(float) * (size_t) rn * (size_t) O);
+    }
+    const int total = M + (g.img_break ? oy - 1 : 0);
+    rows.assign((size_t) total * O, 0.0f);
+    int dst_row = 0;
+    for (int gy = 0; gy < oy; ++gy) {
+        for (int gx = 0; gx < ox; ++gx)
+            std::memcpy(&rows[(size_t) dst_row++ * O], &merged[(size_t) (gy * ox + gx) * O], sizeof(float) * (size_t) O);
+        if (g.img_break && gy + 1 < oy) {
+            if (pix_img_break.size() != (size_t) O) { err = "the [IMG_BREAK] embedding has an unexpected size"; return false; }
+            std::memcpy(&rows[(size_t) dst_row++ * O], pix_img_break.data(), sizeof(float) * (size_t) O);
+        }
+    }
+    nx = total;
+    ny = 1;
     return true;
 }
 

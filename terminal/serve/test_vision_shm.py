@@ -206,6 +206,45 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
             self.assertTrue(e1.closed)
             self.assertEqual(len(v.cache), 0)
 
+    def test_service_prepare_mistral_img_rows_end_with_img_end(self):
+        v = Vision.__new__(Vision)
+        v.supports_shm = False
+        v.max_size = None
+        with tempfile.TemporaryDirectory() as td:
+            v.dir = Path(td)
+            p = Path(td) / "a.sve"
+            p.write_bytes(b"1234")
+            v.all_cached = lambda imgs: True
+            v.encode_all = lambda imgs, cancel=None: [(p, 5)]
+            svc = Service.__new__(Service)
+            svc.vision = v
+            svc.mcp = None
+            svc.preserve_thinking = False
+            svc.drop_oldest = False
+            svc.truncate_middle = False
+            svc.fit_max_tokens = True
+            svc.hy4 = False
+            svc.offline = True
+            svc.image_marks = ("[IMG]", None, (None, "[IMG_END]"))
+            svc.embeddings = threading.local()
+            svc.warm_stop = threading.Event()
+            svc._turn = lambda cancel=None: contextlib.nullcontext()
+            svc._vision_up = lambda cancel=None: None
+            svc._note_unreadable_tool_images = lambda msgs, cancel=None: {}
+            svc.restore_reasoning = lambda msgs: msgs
+            svc.encode_prompt = lambda msgs, tools, kw: [10, 20]
+            svc.tok = SimpleNamespace(
+                encode=lambda s, parse_special=False: [13] if s == "[IMG_END]" else ([10] if parse_special else [99])
+            )
+            svc.engine = SimpleNamespace(info={}, max_context=4096)
+            msgs = [{"role": "user",
+                     "content": [{"type": "image", "source": "data:image/png;base64,AAAA"}]}]
+            with mock.patch("serve.server.write_temporary"):
+                ids, _, _ = svc.prepare(msgs, [], {}, 128)
+            self.assertEqual(ids, [10, 10, 10, 10, 10, 13, 20])
+            self.assertEqual(svc.embeddings.pad, 10)
+            svc.drop_embeddings()
+
     def test_service_prepare_zero_copy_vs_fallback(self):
         v = Vision.__new__(Vision)
         v.supports_shm = True

@@ -39,6 +39,18 @@ int main(int argc, char** argv) {
         CHECK(smart_resize(64, 48, 32, 8192, 4194304).w * smart_resize(64, 48, 32, 8192, 4194304).h >= 8192);
         CHECK(smart_resize(0, 5, 32, 8192, 4194304) == (Size2{0, 0}));
     }
+    {   // Pixtral's dynamic size: align 28, 8..1024 merged tokens; the sizes mtmd gave the test pictures
+        VitGeometry g;
+        g.projector = "pixtral";
+        g.patch = 14;
+        g.merge = 2;
+        g.min_tokens = 8;
+        g.max_tokens = 1024;
+        CHECK(g.align() == 28);
+        CHECK(prepared_size(64, 48, g, 0, 0) == (Size2{112, 84}));
+        CHECK(prepared_size(333, 333, g, 0, 0) == (Size2{336, 336}));
+        CHECK(prepared_size(640, 400, g, 0, 0) == (Size2{644, 392}));
+    }
     // --- MiniCPM-V 4.7's tiles: the shapes poly.10's reader (mtmd, llama.cpp 69f201a2) cut the test pictures into (overview, slice, grid) ---
     {
         VitGeometry g;

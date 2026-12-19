@@ -49,6 +49,11 @@ class Template(unittest.TestCase):
         self.assertIn("[THINK]need weather[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>", p)
         self.assertIn("[TOOL_RESULTS]sunny[/TOOL_RESULTS]", p)
 
+    def test_renders_an_image_as_the_img_marker(self):
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+                                              {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+        self.assertIn("[IMG]", self.t.render(msgs))
+
     def test_effort_words_and_forced_call(self):
         self.assertEqual(effort_kwargs("medium"), {"reasoning_effort": "high"})
         self.assertEqual(effort_kwargs("xhigh"), {"reasoning_effort": "max"})

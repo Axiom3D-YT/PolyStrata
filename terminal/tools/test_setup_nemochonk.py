@@ -1,5 +1,5 @@
 """Tests for setup.py's Mistral 5 Nano (NemoChonk): its pinned MXFP4_MOE, Q4_K_M and Unsloth files, the 64K default
-context, its local chat template, and the install by strata-poly's steps (text only, one card).
+context, its local chat template and Pixtral vision encoder, and the install by strata-poly's steps (one card).
 
     python -m unittest tools.test_setup_nemochonk
 """
@@ -19,6 +19,7 @@ from tools import test_setup_glm as glm_tests  # noqa: E402
 FAM = setup.FAMILIES["nemochonk"]
 FILE1 = "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf"
 FILE2 = "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf"
+MMPROJ = "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
 U4 = [f"NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-0000{i}-of-00002.gguf" for i in (1, 2)]
 U8 = [f"NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-0000{i}-of-00002.gguf" for i in (1, 2)]
 QM = [f"NemoChonk-Nano-95B-A7B-Preview-Q4_K_M-0000{i}-of-00002.gguf" for i in (1, 2)]
@@ -47,6 +48,11 @@ class Pins(unittest.TestCase):
                                    FAM["models"][model]["download_gb"], delta=0.06)
             for f in files:
                 self.assertEqual(len(FAM["sha256"][f][1]), 64)
+        # pictures: the BF16 Pixtral mmproj, run on the CPU in this version
+        self.assertIs(FAM["vision"], True)
+        self.assertTrue(FAM["vision_cpu_only"])
+        self.assertEqual(FAM["mmproj"], MMPROJ)
+        self.assertEqual(FAM["sha256"][MMPROJ], (3375478720, "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd"))
         self.assertEqual(setup.POLY_GGUF_ARCHS["nemochonk"], ("nemochonk",))
         self.assertEqual(FAM["row_bytes"], 12288)
         self.assertEqual(FAM["default_context"], 65536)
@@ -84,6 +90,28 @@ class Main(unittest.TestCase):
         self.assertNotIn("vision", cfg)
         self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(),
                          (ROOT / FAM["local_template"]).read_text())
+
+    def test_install_with_the_vision_encoder(self):
+        self.downloads, self.runs, self.verified = [], [], []
+        code, out, cfg = self.main(["--vision", "yes"], family="nemochonk", model="MXFP4_MOE", ram=64.0, vram=16.0)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.downloads, [FAM["hf"] + FILE1, FAM["hf"] + FILE2, FAM["mmproj_hf"] + MMPROJ])
+        self.assertEqual(self.verified, [(FILE1, *FAM["sha256"][FILE1]), (FILE2, *FAM["sha256"][FILE2]),
+                                         (MMPROJ, *FAM["sha256"][MMPROJ])])
+        vis = cfg["vision"]
+        self.assertEqual(vis["exe"], str(self.t / setup.ENGINE_POLY_DIR / setup.VEXE))
+        self.assertEqual(Path(vis["mmproj"]), self.t / "models" / "nemochonk-MXFP4_MOE" / MMPROJ)
+        self.assertFalse(vis["gpu"])
+        self.assertEqual(vis["max_tokens"], 300)
+        self.assertNotIn("cpu_exe", vis)
+        self.assertIn("images: on (encoder on the CPU)", out)
+
+    def test_a_gpu_vision_reader_asks_for_the_cpu_reader(self):
+        self.downloads, self.runs, self.verified = [], [], []
+        code, out, cfg = self.main(["--vision", "gpu"], family="nemochonk", model="MXFP4_MOE", ram=64.0, vram=31.84)
+        self.assertEqual(code, 0, out)
+        self.assertIn("runs on the CPU in this version", out)
+        self.assertFalse(cfg["vision"]["gpu"])
 
     def test_unsloth_ud_q4_k_xl_installs_from_its_repository(self):
         self.downloads, self.runs, self.verified = [], [], []

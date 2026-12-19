@@ -1343,21 +1343,28 @@ FAMILIES = {
                              (32785752352, "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"),
                              "mmproj-F16.gguf":
                              (908724544, "39db176176a904b101f5173a4f03e785990f9279f94ab373c4fd629ae7011817")}},
-    # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text only, run by strata-poly from
+    # Mistral 5 Nano (NemoChonk 95B-A7B Preview, llama.cpp's "nemochonk"): text and images, run by strata-poly from
     # AtomicChat's MXFP4_MOE split GGUF (two shards, 53.4 GB) or Unsloth's dynamic builds (UD-Q4_K_XL with Q8_0
     # dense weights, UD-Q8_K_XL with BF16 dense weights; the same 32 GDP mixers, 8 sparse-attention layers, 28 MoE
     # layers of 512 experts top-10 + 1 shared and 4 dense layers): the engine runs MXFP4, Q8_0, BF16 and the K/IQ
-    # quantizations its kernels cover.  Its default context is 64K (the cache rows are 12,288 B a token); 200K is
-    # offered too.  No chat template with tools comes in the file, so setup writes the model's own
+    # quantizations its kernels cover.  Pictures use the 3.4 GB Pixtral (patch_merge) vision encoder; its tower runs
+    # on the CPU in this version.  Its default context is 64K (the cache rows are 12,288 B a token); 200K is offered
+    # too.  No chat template with tools comes in the file, so setup writes the model's own
     # (serve/mistral_nemochonk.jinja) into the tokenizer.
-    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)", "by": "Mistral AI; GGUFs by AtomicChat and Unsloth",
+    "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)",
+                  "by": "Mistral AI; GGUFs by AtomicChat and Unsloth, BF16 vision encoder by AtomicChat",
                   "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
-                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; text only",
+                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; reads pictures with a 3.4 GB "
+                           "vision encoder",
                   "hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF") +
                         "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/",
                   "file": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-0000{i}-of-00002.gguf", "shards": 2,
                   "tag": "nemochonk-", "name": "mistral-5-nano", "arch": "nemochonk", "engine": "poly",
-                  "vision": False, "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
+                  "vision": True, "vision_cpu_only": True,
+                  "mmproj_hf": hf("AtomicChat/NemoChonk-Nano-95B-A7B-GGUF"),
+                  "mmproj": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+                  "vision_gb": 3.4, "vision_vram_gb": 4.5,
+                  "experimental": True, "one_card": True, "one_request": True, "row_bytes": 12288,
                   "default_context": 65536,
                   "contexts": [8192, 32768, 65536, 131072, 204800],
                   "local_template": "serve/mistral_nemochonk.jinja",
@@ -1383,6 +1390,8 @@ FAMILIES = {
                              (31282506496, "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"),
                              "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf":
                              (22100037408, "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"),
+                             "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf":
+                             (3375478720, "89b57b7d5c2a9b0085b7ea87cef42567d34dcf51c0918cce0d7f29bcd18fc4fd"),
                              "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf":
                              (49524185280, "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"),
                              "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf":
@@ -11610,15 +11619,19 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # images: the encoder on the GPU takes VRAM the experts would have, so a small card gets it on the CPU
     vision = "none"
     if sees:
-        auto = "gpu" if vram >= POLY_VISION_GPU_GB else "cpu"
+        auto = "cpu" if fam.get("vision_cpu_only") else ("gpu" if vram >= POLY_VISION_GPU_GB else "cpu")
         if a.vision:
             vision = {"yes": auto, "no": "none"}.get(a.vision, a.vision)
+            if vision == "gpu" and fam.get("vision_cpu_only"):
+                warn(f"--vision gpu: {title}'s picture reader runs on the CPU in this version; using the CPU reader")
+                vision = "cpu"
         else:
             say()
             say(f"  Images: the model can also read pictures (screenshots, photos, scanned pages). This adds a "
                 f"{fam['vision_gb']} GB")
             say("  download and a compile of the image encoder, which " +
-                (f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
+                ("runs on the CPU in this version (a few seconds a picture)." if fam.get("vision_cpu_only") else
+                 f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
                  if auto == "gpu" else
                  f"runs on the CPU on this card (a few seconds a picture; --vision gpu: ~{fam['vision_vram_gb']} "
                  "GB of VRAM)."))

@@ -288,8 +288,9 @@ FALLBACK_FAMILIES = {
                                       "download_gb": 132.6, "ram_gb": 119, "arena_gb": 125.8}}},
     "nemochonk": {"title": "Mistral 5 Nano (NemoChonk)",
                   "about": "on the strata-poly engine: Linux, one NVIDIA or AMD card (run on 16 GB), 64K context by "
-                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; text only",
-                  "tag": "nemochonk-", "engine": "poly", "vision": False, "experimental": True,
+                           "default; a 53 GB GGUF, ~57 GB of RAM beside an 8 GB card; reads pictures with a 3.4 GB "
+                           "vision encoder",
+                  "tag": "nemochonk-", "engine": "poly", "vision": True, "experimental": True,
                   "default_context": 65536,
                   "models": {"MXFP4_MOE": {
                       "about": "MXFP4 routed experts (E8M0-scaled 4-bit), Q8_0 dense weights (AtomicChat)",

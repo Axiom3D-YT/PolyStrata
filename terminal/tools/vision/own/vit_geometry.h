@@ -48,7 +48,9 @@ struct VitGeometry {
     int min_tokens = 8;               // the image's token limits (Qwen's preprocessor_config; --min-tokens / --max-tokens override)
     int max_tokens = 4096;
     int merger_in = 0;                // width * merge^2
-    int merger_hidden = 0;            // mm.0's output width
+    int merger_hidden = 0;            // mm.0's output width (pixtral: mm.1's output width)
+    int patch_merger_out = 0;         // pixtral: mm.patch_merger's output width
+    bool img_break = false;           // pixtral: v.token_embd.img_break is written after each row of the merged grid but the last
     int pool = 0;                     // gemma4v: the tokens averaged into one, pool x pool (= merge, clip.vision.projector.scale_factor); 0 none
     bool std_norm = false;            // gemma4v: v.std_bias and v.std_scale after the pool
     int insert_layer = -1;            // minicpmv4_7: the window merger runs after this layer (clip.vision.wa_layer_indexes[0])
@@ -62,6 +64,7 @@ struct VitGeometry {
 
     bool minicpmv() const { return projector == "minicpmv4_7"; }
     bool inkling() const { return projector == "inkling2v"; }
+    bool pixtral() const { return projector == "pixtral"; }
     // tokens a patch grid gives: (w / merge) * (h / merge) for a w x h patch grid
     int align() const { return patch * merge; }   // image sides are multiples of this
 };
