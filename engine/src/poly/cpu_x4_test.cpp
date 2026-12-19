@@ -299,11 +299,12 @@ int main() {
         }
     }
 
-    // End-to-end cpu_experts() multi-row bit-exactness (tests dot_rows + dot_x4 + multirow_down together).
-    // Expert 0 used by all 4 rows (m=4), Expert 1 by 3 rows (m=3), Expert 2 by 2 rows (m=2), Expert 3 by 1 row (m=1).
+    // End-to-end cpu_experts() multi-row bit-exactness (tests dot_rows + dot_x4 + multirow_down together, and the
+    // opt-in eight-row IQ kernels for m = 2..8).  Expert 0 is used by all 8 rows (m=8), Expert 1 by 7 (m=7), ...,
+    // Expert 7 by 1 (m=1).
     {
         strata::poly::Workers workers(2);
-        const int n_embd = 512, n_ff = 256, n_rows = 4, n_exp = 4;
+        const int n_embd = 512, n_ff = 256, n_rows = 8, n_exp = 8;
         for (const Q::Type t : {Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S, Q::Type::IQ3_XXS, Q::Type::IQ3_S}) {
             const Q::TypeInfo* ti = Q::type_info((int) t);
             const size_t gu_row = Q::row_bytes((int) t, n_embd);
@@ -319,9 +320,9 @@ int main() {
             std::vector<float> x((size_t) n_rows * n_embd);
             for (float& v : x) v = nd(rng);
 
-            // Row 0: e0,e1,e2,e3; Row 1: e0,e1,e2; Row 2: e0,e1; Row 3: e0 (gives m=4,3,2,1 runs).
+            // Row 0: e0..e7; Row 1: e0..e6; ...; Row 7: e0 (gives m=8..1 runs).
             std::vector<strata::poly::CpuExpert> batch;
-            const float wts[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+            const float wts[8] = {0.40f, 0.30f, 0.20f, 0.10f, 0.08f, 0.06f, 0.04f, 0.02f};
             for (int r = 0; r < n_rows; ++r) {
                 for (int e = 0; e < n_exp - r; ++e) {
                     strata::poly::CpuExpert ce{};
@@ -354,7 +355,7 @@ int main() {
                     differ += std::memcmp(&out_batch[(size_t) r * n_embd + j], &out_solo[(size_t) j], sizeof(float)) != 0;
             }
             failed += differ != 0;
-            std::printf("cpu_x4_test: %-8s cpu_experts(rows=4, m=1..4) vs solo: %d of %d floats differ\n", ti->name,
+            std::printf("cpu_x4_test: %-8s cpu_experts(rows=8, m=1..8) vs solo: %d of %d floats differ\n", ti->name,
                         differ, n_rows * n_embd);
         }
     }

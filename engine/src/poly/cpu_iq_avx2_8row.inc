@@ -84,12 +84,11 @@ static_assert(kEvenSigns.v[0] == 0x0101010101010101ull && kEvenSigns.v[1] == 0xF
               "kEvenSigns parity table mismatch");
 
 inline float hsum8(__m256 v) noexcept {
-    const __m128 lo = _mm256_castps256_ps128(v);
-    const __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
+    // The quant layer's hsum_float_8() order, so a value is the one-row kernel's bits.
+    __m128 s = _mm256_extractf128_ps(v, 1);
+    s = _mm_add_ps(s, _mm256_castps256_ps128(v));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
 }
 
 inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) noexcept {
@@ -218,12 +217,12 @@ inline void row_dot_generic(const uint8_t* row, int nblocks, const block_q8_K* c
                 }
             }
         }
-        const float dx = h2f(u16_le(blk)) * Fmt32<TY>::K;
+        const float dx = h2f(u16_le(blk));
         for (int t = 0; t < NT; ++t) {
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(acci[t]), accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = Fmt32<TY>::K * hsum8(accf[t]);
 }
 
 // IQ2_XS (17) vectorized sign/scale decode (uses single int32 accumulator at NT >= 3 to stay inside 16 YMM registers).
@@ -305,13 +304,13 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 }
             }
         }
-        const float dx = h2f(u16_le(blk)) * 0.125f;
+        const float dx = h2f(u16_le(blk));
         for (int t = 0; t < NT; ++t) {
             const __m256i tot = (kAccs == 2) ? _mm256_add_epi32(acc[t][0], acc[t][1]) : acc[t][0];
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(tot), accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum8(accf[t]);
 }
 
 // Q3_K (11, 110 B) & Q4_K (12, 144 B) 8-token weight-reuse kernels (1 DDR5 weight read for up to 8 tokens + AVX-VNNI).
