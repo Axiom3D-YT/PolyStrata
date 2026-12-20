@@ -666,6 +666,7 @@ class Assembler:
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        self.want_summary = reasoning.get("summary") in ("auto", "concise", "detailed")
         self.response = {
             "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
@@ -727,6 +728,11 @@ class Assembler:
             text = item["content"][0]["text"]
             out.append(self.event("response.reasoning_text.done", item_id=item["id"], output_index=at,
                                   content_index=0, text=text))
+            if self.want_summary and item.get("summary"):
+                out.append(self.event("response.reasoning_summary_text.done", item_id=item["id"], output_index=at,
+                                      summary_index=0, text=text))
+                out.append(self.event("response.reasoning_summary_part.done", item_id=item["id"], output_index=at,
+                                      summary_index=0, part={"type": "summary_text", "text": text}))
             if self.encrypted:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
                     json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -747,11 +753,20 @@ class Assembler:
                 return out
             if self.item is None or self.item["type"] != "reasoning":
                 out += self.close()
-                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
+                sum_init = [{"type": "summary_text", "text": ""}] if self.want_summary else []
+                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": sum_init,
                                    "content": [{"type": "reasoning_text", "text": ""}]})
+                if self.want_summary:
+                    out.append(self.event("response.reasoning_summary_part.added", item_id=self.item["id"],
+                                          output_index=self.index, summary_index=0,
+                                          part={"type": "summary_text", "text": ""}))
             self.item["content"][0]["text"] += ev.text
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text))
+            if self.want_summary:
+                self.item["summary"][0]["text"] += ev.text
+                out.append(self.event("response.reasoning_summary_text.delta", item_id=self.item["id"],
+                                      output_index=self.index, summary_index=0, delta=ev.text))
         elif kind == "content":
             if not ev.text:
                 return out
