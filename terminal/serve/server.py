@@ -79,6 +79,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
+from serve import pinned_sessions
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
     ANSWER_RESERVE_MIN,
     ANSWER_ROOM_MIN_CAP,
@@ -12792,6 +12793,7 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        pinned_sessions.before_generate(self, ids)
                         with self.status_lock:
                             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
@@ -13524,6 +13526,8 @@ class Service:
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
                         if st.get("busy") and not timed_out:
+                            if not admission_rejected and finish in ("stop", "length", "tool_calls"):
+                                pinned_sessions.after_generate(self, ids, raw_ids)
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
@@ -14946,6 +14950,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/pins":
+                if self._authorized():
+                    self._json(200, pinned_sessions.list_pins(svc))
             elif path in ("/api/models", "/api/models/current"):
                 if self._authorized():
                     models = svc.models()
@@ -15165,6 +15172,9 @@ def make_handler(svc: Service):
                     self._count_tokens(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif path == "/v1/pins":
+                    code, body = pinned_sessions.handle_post(svc, req)
+                    self._json(code, body)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
