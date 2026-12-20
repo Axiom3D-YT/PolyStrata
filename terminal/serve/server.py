@@ -13091,7 +13091,13 @@ class Service:
                                                         hold.record_plain_sent(joined)
                                                         answered = True
                                                         if loop_guard is not None:
-                                                            loop_guard.record_plain_batch(used, joined)
+                                                            _cur_tps = (n / max(0.05, time.perf_counter() - (waiting + first_engine_token_s))) if (first_engine_token_s is not None and n >= 128) else 0.0
+                                                            _gh = loop_guard.record_plain_batch(used, joined, tok_s=_cur_tps)
+                                                            if _gh is not None:
+                                                                degenerate_loop = _gh
+                                                                finish = "length"
+                                                                stop_gen = True
+                                                                break
                                                     parser.record_plain(joined)
                                                     if joined:
                                                         tail = (tail + joined)[-2:]
@@ -13223,8 +13229,9 @@ class Service:
                                             new_unread = parser.unread > last_unread
                                             last_unread = parser.unread
                                             guard_state = "content" if in_post_call_lookahead else parser.state
+                                            _cur_tps = (n / max(0.05, time.perf_counter() - (waiting + first_engine_token_s))) if (first_engine_token_s is not None and n >= 128) else 0.0
                                             guard_hit = loop_guard.feed(
-                                                t, piece, state=guard_state, malformed_tool=new_unread
+                                                t, piece, state=guard_state, malformed_tool=new_unread, tok_s=_cur_tps
                                             )
                                             if guard_hit is not None:
                                                 degenerate_loop = guard_hit

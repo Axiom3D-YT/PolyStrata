@@ -254,13 +254,39 @@ class DegenerateLoopGuard:
             and "[|" not in self._text
         )
 
-    def record_plain_batch(self, token_ids, text: str) -> None:
+    def _check_high_speed_plain_loop(self, tok_s: float) -> str | None:
+        """When generation speed > 130 tok/s (MTP 100% draft-accepting a repeat), catch conservative plain-text loops."""
+        if tok_s <= 130.0:
+            return None
+        ids = self._ids
+        n_ids = len(ids)
+        if n_ids < 256:
+            return None
+        last_tok = ids[-1]
+        max_p = min(DEGENERATE_LOOP_MAX_PERIOD, n_ids // 6)
+        for p in range(1, max_p + 1):
+            if ids[-1 - p] != last_tok or ids[-1 - 2 * p] != last_tok:
+                continue
+            span = max(256, p * 6)
+            if n_ids < span:
+                continue
+            start = n_ids - span
+            if ids[start + p:] == ids[start:n_ids - p]:
+                unit = self._tok.decode(ids[-p:])
+                stripped = "".join(unit.split())
+                if len(stripped) >= 8 and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
+                    return f"high_speed_plain_loop(tok_s={tok_s:.0f},period={p},tokens={span})"
+                break
+        return None
+
+    def record_plain_batch(self, token_ids, text: str, tok_s: float = 0.0) -> str | None:
         """Mirror per-token _ids and _text tracking for a plain content burst."""
         self._ids.extend(token_ids)
         if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
             del self._ids[:-_DEGENERATE_LOOP_KEEP]
         if text:
             self._text = (self._text + text)[-1024:]
+        return self._check_high_speed_plain_loop(tok_s)
 
     def reset(self) -> None:
         self._ids.clear()
@@ -271,7 +297,7 @@ class DegenerateLoopGuard:
         self._nested_think_closers = 0
         self._nested_tool_opens = 0
 
-    def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False) -> str | None:
+    def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False, tok_s: float = 0.0) -> str | None:
         if state not in ("content", "call", "json", "invoke"):
             return None
         self._ids.append(token_id)
@@ -342,7 +368,7 @@ class DegenerateLoopGuard:
                     if self.has_malformed_tool and unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
                         return f"repeating_tool_loop(period={p},tokens={span})"
                     break
-        return None
+        return self._check_high_speed_plain_loop(tok_s)
 
 
 _HESITATION_FENCE_RE = re.compile(r"`{3,}|~{3,}")
