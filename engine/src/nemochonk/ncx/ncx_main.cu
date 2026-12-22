@@ -443,6 +443,9 @@ struct Engine {
     ncx::KvArena kv_arena;      // elastic KV (auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
+    bool kv_host = false;
+    size_t bytes_host_kv = 0;
+    std::vector<void*> host_kv_ptrs;
     bool pool_elastic = false;
     NcKvType kv_type = parse_kv_type();
     size_t kv_logged = 0;
@@ -794,6 +797,16 @@ struct Engine {
     bool elastic_kv = false;
     size_t ekv_logged = 0;
 #endif
+    uint8_t* kv_alloc_host_bytes(size_t total_bytes) {
+        void* hp = nullptr;
+        void* dp = nullptr;
+        CK(cudaHostAlloc(&hp, total_bytes, cudaHostAllocMapped));
+        std::memset(hp, 0, total_bytes);
+        CK(cudaHostGetDevicePointer(&dp, hp, 0));
+        host_kv_ptrs.push_back(hp);
+        bytes_host_kv += total_bytes;
+        return reinterpret_cast<uint8_t*>(dp);
+    }
     uint8_t* kv_alloc_bytes(size_t total_bytes, size_t per_token_bytes, size_t* acct) {
 #if defined(STRATA_USE_HIP)
         if (elastic_kv) {
@@ -1455,7 +1468,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb_init = 0, tb_init = 0;
         ncx_mem_info(&fb_init, &tb_init);
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
-        if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
+        if (kv_host) {
+            std::fprintf(stderr, "[ncx] host-RAM KV ON (UVA mapped, ctx=%d, kv=%s)\n", ctx, nc_kv_type_name(kv_type));
+        } else if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
             std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s)\n",
                          kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
@@ -1641,7 +1656,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
+                if (kv_host) {
+                    d.kc = kv_alloc_host_bytes((size_t)max_ctx * kv_rb);
+                    d.vc = kv_alloc_host_bytes((size_t)max_ctx * kv_rb);
+                    d.ikc = reinterpret_cast<bf16*>(kv_alloc_host_bytes((size_t)max_ctx * IDX_HD * 2));
+                } else if (kv_elastic) {
                     d.kc = kv_arena.add(kv_rb);
                     d.vc = kv_arena.add(kv_rb);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
@@ -4573,6 +4592,7 @@ int main(int argc, char** argv) {
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+    bool kv_host_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
 #if defined(STRATA_USE_HIP)
@@ -4649,6 +4669,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
+        else if (a == "--kv-host") kv_host_arg = true;
         else if (a == "--peer-device") peer_dev_arg = std::atoi(nx().c_str());
         else if (a == "--peer-auto") peer_dev_arg = -2;
 #if !defined(STRATA_USE_HIP)
@@ -4763,6 +4784,7 @@ int main(int argc, char** argv) {
             if (sz <= ctx && sz + gen_need > ctx_need) ctx_need = sz + gen_need;
         ctx = ctx_need;
     }
+    e.kv_host = kv_host_arg;
     if (!e.load(model, ctx, tmax)) return 1;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
