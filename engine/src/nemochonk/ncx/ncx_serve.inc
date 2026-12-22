@@ -317,8 +317,12 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
+#include "ncx_ssd.inc"
+
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
+                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
+                         const std::string& conv_cache_dir = "", uint64_t conv_disk_mib = 102400,
+                         const std::string& shared_prefix_dir = "", uint64_t shared_prefix_disk_mib = 16384) {
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -368,6 +372,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
+    std::vector<NcxDiskEntry> ssd_conv_idx, ssd_pref_idx;
+    uint64_t ssd_clock = 0;
+    const bool ssd_conv_on = conv_on && !conv_cache_dir.empty();
+    const bool ssd_pref_on = prefix_cache && !shared_prefix_dir.empty();
+    if (ssd_conv_on) ncx_ssd_scan(conv_cache_dir, (int)e.kv_type, ssd_conv_idx, ssd_clock, "conv");
+    if (ssd_pref_on) ncx_ssd_scan(shared_prefix_dir, (int)e.kv_type, ssd_pref_idx, ssd_clock, "prefix");
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
@@ -422,6 +432,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
             }
             if (victim == parked.size()) return;
+            if (ssd_conv_on) ncx_ssd_spill(conv_cache_dir, (int)e.kv_type, *parked[victim], conv_disk_mib * 1048576ull, ssd_conv_idx, ssd_clock, "conv");
             parked_bytes -= parked[victim]->total_bytes();
             parked.erase(parked.begin() + (long)victim);
             ++park_evictions;
@@ -432,6 +443,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         p->used = ++park_clock;
         const size_t pb = p->total_bytes();
         const size_t n_ck = p->ckpts.size();
+        if (ssd_conv_on) ncx_ssd_spill(conv_cache_dir, (int)e.kv_type, *p, conv_disk_mib * 1048576ull, ssd_conv_idx, ssd_clock, "conv");
+        if (ssd_pref_on && !cks.empty()) ncx_ssd_spill(shared_prefix_dir, (int)e.kv_type, *p, shared_prefix_disk_mib * 1048576ull, ssd_pref_idx, ssd_clock, "prefix");
         parked_bytes += pb;
         parked.push_back(std::move(p));
         std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
@@ -560,6 +573,58 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         if (!best_parked_ckpt || pc > best_parked_ckpt->toks.size()) {
                             best_parked = pp.get();
                             best_parked_ckpt = &c;
+                        }
+                    }
+                }
+            }
+            if (ssd_conv_on || ssd_pref_on) {
+                size_t best_ram_pc = std::max(best ? best->toks.size() : 0, best_parked_ckpt ? best_parked_ckpt->toks.size() : 0);
+                NcxDiskEntry* best_disk = nullptr;
+                size_t best_disk_pc = best_ram_pc;
+                auto scan_idx = [&](std::vector<NcxDiskEntry>& idx) {
+                    for (auto& ent : idx) {
+                        for (size_t ci = 0; ci < ent.ckpt_toks.size(); ++ci) {
+                            const size_t pc = ent.ckpt_toks[ci].size();
+                            if (pc >= ids.size() || pc <= best_disk_pc) continue;
+                            if (ncx_lcp(ent.ckpt_toks[ci], ids, pc) < pc) continue;
+                            if (!ncx_imgs_prefix_match(ent.ckpt_imgs[ci], req_img_h, req_img_b)) continue;
+                            best_disk_pc = pc;
+                            best_disk = &ent;
+                        }
+                    }
+                };
+                if (ssd_conv_on) scan_idx(ssd_conv_idx);
+                if (ssd_pref_on) scan_idx(ssd_pref_idx);
+                if (best_disk && conv_on) {
+                    std::unique_ptr<NcxParkedConv> lp(new NcxParkedConv());
+                    const double td0 = now_s();
+                    if (ncx_ssd_read_full(best_disk->path, (int)e.kv_type, *lp)) {
+                        best_disk->used = ++ssd_clock;
+                        const size_t need = lp->total_bytes();
+                        if (need <= conv_cache_bytes) {
+                            while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
+                                size_t victim = 0;
+                                for (size_t i = 1; i < parked.size(); ++i) if (parked[i]->used < parked[victim]->used) victim = i;
+                                if (parked.empty()) break;
+                                parked_bytes -= parked[victim]->total_bytes();
+                                parked.erase(parked.begin() + (long)victim);
+                                ++park_evictions;
+                            }
+                            lp->used = ++park_clock;
+                            parked_bytes += need;
+                            parked.push_back(std::move(lp));
+                            NcxParkedConv* pp = parked.back().get();
+                            for (auto& c : pp->ckpts) {
+                                const size_t pc = c.toks.size();
+                                if (pc < ids.size() && ncx_lcp(c.toks, ids, pc) == pc && ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) {
+                                    if (!best_parked_ckpt || pc > best_parked_ckpt->toks.size()) {
+                                        best_parked = pp;
+                                        best_parked_ckpt = &c;
+                                    }
+                                }
+                            }
+                            std::fprintf(stderr, "[ncx] ssd-restore: loaded %zu MiB from %s in %.1f ms\n",
+                                         need >> 20, best_disk->path.c_str(), (now_s() - td0) * 1000.0);
                         }
                     }
                 }

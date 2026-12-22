@@ -73,7 +73,8 @@ def is_nemochonk(cfg: dict | None) -> bool:
 
 
 def is_nemochonk_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+    b = _base(exe)
+    return b.startswith(EXE_PREFIX) or b == "ncx"
 
 
 def is_nemochonk_model_path(path) -> bool:

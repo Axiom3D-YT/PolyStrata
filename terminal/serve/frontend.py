@@ -143,6 +143,7 @@ class ChatTemplate:
                 settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
                 if settings is not None:
                     kwargs["model_settings"] = settings
+            if tools: tools = [{"type": "function", "function": t} if isinstance(t, dict) and "function" not in t else t for t in tools]
             text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
             return nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt)
         template = self.template

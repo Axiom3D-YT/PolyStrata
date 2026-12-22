@@ -386,6 +386,7 @@ from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
+from serve import pinned_sessions  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
 from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env  # noqa: E402
@@ -5279,6 +5280,8 @@ class Service:
         self.nemochonk = getattr(engine, "nemochonk_engine", False) is True    # the NemoChonk-Nano-95B-A7B engine: </s> ends a turn; every control token's text typed into a message stays text
         if self.nemochonk:
             self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
         self.muse = getattr(engine, "muse_engine", False) is True      # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
         if self.muse:
@@ -7564,6 +7567,7 @@ class Service:
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
                     if not par:
                         self.ensure_loaded()
+                        pinned_sessions.before_generate(self, ids)
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -8074,6 +8078,8 @@ class Service:
                     # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
                         if st.get("busy") and not timed_out:
+                            if not admission_rejected and finish in ("stop", "length", "tool_calls"):
+                                pinned_sessions.after_generate(self, ids, raw_ids)
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
@@ -9408,6 +9414,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/pins":
+                if self._authorized():
+                    self._json(200, pinned_sessions.list_pins(svc))
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
@@ -9564,6 +9573,9 @@ def make_handler(svc: Service):
                     self._detokenize(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
+                elif path == "/v1/pins":
+                    code, body = pinned_sessions.handle_post(svc, req)
+                    self._json(code, body)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault

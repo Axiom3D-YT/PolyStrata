@@ -183,7 +183,7 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen2"
     if p == "ling32":
         return "ling32"
-    if p in NEMOCHONK_PRES:
+    if p in NEMOCHONK_PRES or p == "tekken-num3":
         return "nemochonk"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
