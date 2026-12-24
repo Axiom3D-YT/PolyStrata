@@ -7107,9 +7107,11 @@ void Engine::start_async_ranker() {
                     auto& vc = sc.vict[(size_t) c];
                     auto& cc = sc.cand[(size_t) c];
                     auto& oc = sc.once[(size_t) c];
+                    const float draft_boost =
+                        (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? opt_.draft_cache_boost : 1.0f;
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t i = (size_t) il * ne + (size_t) e;
-                        const float r = p->req_recent[i];
+                        const float r = draft_boost > 1.0f ? p->req_recent[i] * draft_boost : p->req_recent[i];
                         const int64_t pr = prior_.empty() ? 0 : prior_[i];
                         if (p->req_resident[i]) {
                             vc.push_back({il, e, r, pr});
@@ -7245,9 +7247,11 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         auto& vc = sc.vict[(size_t) L.trade];
         auto& cc = sc.cand[(size_t) L.trade];
         auto& oc = sc.once[(size_t) L.trade];
+        const float draft_boost =
+            (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? opt_.draft_cache_boost : 1.0f;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
-            const float r = recent[i];
+            const float r = draft_boost > 1.0f ? recent[i] * draft_boost : recent[i];
             const int64_t pr = prior_.empty() ? 0 : prior_[i];
             if (resident[i]) {
                 vc.push_back({il, e, r, pr});

@@ -750,6 +750,15 @@ void Nemochonk::alloc_caches() {
                             stage_slot_exp_.assign(slots, -1);
                             stage_slot_epoch_.assign(slots, -1);
                         }
+                        const char* dsteal = std::getenv("STRATA_NEMO_DEC_STEAL");
+                        dec_steal_max_ = kDecStealMax;
+                        if (dsteal && *dsteal) {
+                            const int v = std::atoi(dsteal);
+                            dec_steal_max_ = v <= 0 ? 0 : std::min(v, kStageBatchSlots);
+                        }
+                        if (dec_steal_max_ > 0) {
+                            dec_stage_ = dmalloc((size_t) dec_steal_max_ * stride, "nemochonk decode steal stage");
+                        }
                     } catch (const std::exception& e) {
                         if (copy) (void) cudaStreamDestroy(copy);
                         gqa_copy_st_ = nullptr;
@@ -1129,7 +1138,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
 void Nemochonk::layer_tail(Layer&, int, int) {}
 
 void Nemochonk::output_rows(int first, int rows, float* h) {
-    const bool prof = nprof().mode != 0;
+    const bool prof = nprof().mode != 0 && !recording_;
     const double t0 = prof ? nemo_now_ms() : 0.0;
     nemochonk::hc3_head_norm(r_ + (size_t) first * (size_t) streams() * (size_t) n_embd_, fp(hc_head_read_),
                              fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
@@ -1390,7 +1399,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         return;
     }
     (void) il;
-    const bool ps = nprof().mode == 1;
+    const bool ps = nprof().mode == 1 && !recording_;
     double t0 = ps ? nemo_now_ms() : 0.0;
     auto mark = [&](int slot) {
         if (!ps) return;
@@ -1659,7 +1668,7 @@ void Nemochonk::finish_decode_cpu_experts(const Layer& L, int il, int n, const f
 
 void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     Layer& L = layers_[(size_t) il];
-    const int pmode = nprof().mode;
+    const int pmode = recording_ ? 0 : nprof().mode;
     const bool ps = pmode == 1;
     const double moe_h0 = pmode ? nemo_now_ms() : 0.0;
     if (n == 1) {
@@ -1695,7 +1704,15 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         if (pmode) nemo_prof_add(13, nemo_now_ms() - r0);
         int32_t cid[64];
         float cw[64];
-        int nc = 0;
+        int nc_res = 0;
+        struct ColdOne {
+            int e;
+            float w;
+            const uint8_t* src;
+            bool pinned;
+        };
+        ColdOne cold_one[64];
+        int n_cold = 0;
         dec_cpu_.clear();
         for (int k = 0; k < n_used_; ++k) {
             const int e = dec_ids_[(size_t) k];
@@ -1705,65 +1722,161 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             if (ui < use_.size()) ++use_[ui];
             if (n_swap_ > 0 && ui < recent_.size()) recent_[ui] += 1.f;
             if (L.slot[(size_t) e]) {
-                cid[nc] = e;
-                cw[nc] = w;
-                ++nc;
+                cid[nc_res] = e;
+                cw[nc_res] = w;
+                ++nc_res;
                 ++stats_.gpu_experts;
-            } else {
-                CpuExpert c{};
-                if (const uint8_t* wp = warm_pin_has(il, e)) {
-                    c.gate = c.up = wp;
-                    c.down = wp + L.gu2();
-                } else if (const uint8_t* p = pool_has(il, e)) {
-                    c.gate = c.up = p;
-                    c.down = p + L.gu2();
-                } else if (const uint8_t* m = mirror(il, e)) {
-                    c.gate = c.up = m;
-                    c.down = m + L.gu2();
-                } else {
-                    c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
-                    c.down = L.exp_down + (size_t) e * L.d_bytes;
-                }
-                c.weight = w;
-                c.row = 0;
-                dec_cpu_.push_back(c);
-                ++stats_.cpu_experts;
+            } else if (n_cold < 64) {
+                bool pinned = false;
+                const uint8_t* src = dec_steal_src(il, e, pinned);
+                cold_one[n_cold++] = {e, w, src, pinned};
             }
         }
-        // Enqueue cold-pool reads BEFORE launching resident GPU experts so pool_threads_ start reading early.
+        const size_t xfer_bytes = L.gu2() + L.d_bytes;
+        const bool can_steal = dec_stage_ != nullptr && dec_steal_max_ > 0 && gqa_copy_st_ != nullptr &&
+                               h_stage_ring_[0] != nullptr && L.u_bytes == 0 && xfer_bytes <= gqa_slot_stride_ &&
+                               kernels::native_mmvq_supported((int) L.gu_type) &&
+                               kernels::native_mmvq_supported((int) L.d_type);
+        ColdOne stolen_one[kStageBatchSlots];
+        int ns = 0;
+        bool stolen_mark[64] = {};
+        if (can_steal && n_cold >= 3) {
+            const int max_steal = std::min(dec_steal_max_, n_cold / 2);
+            // Pass 1: zero-copy warm_pin_ experts; Pass 2: RAM pool/mirror experts.
+            for (int pass = 0; pass < 2 && ns < max_steal; ++pass) {
+                for (int i = 0; i < n_cold && ns < max_steal; ++i) {
+                    if (stolen_mark[i] || !cold_one[i].src) continue;
+                    if ((pass == 0) != cold_one[i].pinned) continue;
+                    stolen_mark[i] = true;
+                    stolen_one[ns++] = cold_one[i];
+                }
+            }
+        }
+        for (int i = 0; i < n_cold; ++i) {
+            if (stolen_mark[i]) {
+                touch_pool_slot(il, cold_one[i].e, /*promote=*/true);
+                ++stats_.gpu_experts;
+                continue;
+            }
+            const int e = cold_one[i].e;
+            CpuExpert c{};
+            // Keep pool_ hits pointing at L.exp_gate so pool_take() updates SLRU tick/ref/prot instead of skipping them.
+            if (const uint8_t* wp = warm_pin_has(il, e)) {
+                c.gate = c.up = wp;
+                c.down = wp + L.gu2();
+            } else if (const uint8_t* m = mirror(il, e)) {
+                c.gate = c.up = m;
+                c.down = m + L.gu2();
+            } else {
+                c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
+                c.down = L.exp_down + (size_t) e * L.d_bytes;
+            }
+            c.weight = cold_one[i].w;
+            c.row = 0;
+            dec_cpu_.push_back(c);
+            ++stats_.cpu_experts;
+        }
+        // Enqueue cold-pool reads BEFORE launching resident GPU experts or stealing DMA so pool_threads_ start reading early.
         begin_decode_cpu_reads(L, il);
         static const bool dec_stats = [] {
             const char* v = std::getenv("STRATA_NEMO_DECODE_STATS");
             return v != nullptr && v[0] != '0';
         }();
         if (dec_stats)
-            std::fprintf(stderr, "nemo decode il=%d gpu=%d cpu=%d\n", il, nc, (int) dec_cpu_.size());
+            std::fprintf(stderr, "nemo decode il=%d gpu=%d steal=%d cpu=%d\n", il, nc_res, ns, (int) dec_cpu_.size());
         const double g0 = pmode ? nemo_now_ms() : 0.0;
-        if (nc > 0) {
+        const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
+        if (nc_res > 0) {
             kernels::MmvqSlots up{}, down{};
-            for (int j = 0; j < nc; ++j) {
+            for (int j = 0; j < nc_res; ++j) {
                 up.w[j] = L.slot[(size_t) cid[j]];
                 up.x[j] = xq_lat_;
                 up.y[j] = dec_hid_ + (size_t) j * (size_t) n_ff_expert_;
             }
-            const bool one_up = nc > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, nc, latent_, n_ff_expert_, st_);
+            const bool one_up =
+                nc_res > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, nc_res, latent_, n_ff_expert_, st_);
             if (!one_up)
-                for (int j = 0; j < nc; ++j)
+                for (int j = 0; j < nc_res; ++j)
                     kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
-            nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, nc * n_ff_expert_, 16.0f, st_);
-            const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
-            for (int j = 0; j < nc; ++j) {
+            nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, nc_res * n_ff_expert_, 16.0f, st_);
+            for (int j = 0; j < nc_res; ++j) {
                 down.w[j] = (const uint8_t*) L.slot[(size_t) cid[j]] + L.gu2();
                 down.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) j * q8h;
                 down.y[j] = dec_out_ + (size_t) j * (size_t) latent_;
             }
             const bool one_down =
-                nc > 1 && kernels::native_mmvq_slots((int) L.d_type, down, nc, n_ff_expert_, latent_, st_);
+                nc_res > 1 && kernels::native_mmvq_slots((int) L.d_type, down, nc_res, n_ff_expert_, latent_, st_);
             if (!one_down)
-                for (int j = 0; j < nc; ++j)
+                for (int j = 0; j < nc_res; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
                                          st_);
         }
+        if (ns > 0) {
+            const cudaStream_t cst = cs(gqa_copy_st_);
+            bool need_ring = false;
+            for (int j = 0; j < ns; ++j)
+                if (!stolen_one[j].pinned) need_ring = true;
+            if (need_ring) ck(cudaEventSynchronize((cudaEvent_t) ev_stage_ring_[0]), "dec steal ring wait");
+            if (ev_stage_free_) ck(cudaStreamWaitEvent(cst, (cudaEvent_t) ev_stage_free_, 0), "dec steal stage free");
+            uint8_t* hbuf = h_stage_ring_[0];
+            if (need_ring && ns >= 2 && workers_) {
+                workers_->run(ns, [&](int j) {
+                    if (stolen_one[j].pinned) return;
+                    uint8_t* hd = hbuf + (size_t) j * gqa_slot_stride_;
+                    if (stream_stage_) stage_copy_streaming(hd, stolen_one[j].src, xfer_bytes);
+                    else std::memcpy(hd, stolen_one[j].src, xfer_bytes);
+                });
+                for (int j = 0; j < ns; ++j) {
+                    uint8_t* dst = (uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_;
+                    const uint8_t* src_p =
+                        stolen_one[j].pinned ? stolen_one[j].src : (hbuf + (size_t) j * gqa_slot_stride_);
+                    ck(cudaMemcpyAsync(dst, src_p, xfer_bytes, cudaMemcpyHostToDevice, cst), "dec steal dma");
+                }
+            } else {
+                for (int j = 0; j < ns; ++j) {
+                    uint8_t* dst = (uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_;
+                    if (stolen_one[j].pinned) {
+                        ck(cudaMemcpyAsync(dst, stolen_one[j].src, xfer_bytes, cudaMemcpyHostToDevice, cst),
+                           "dec steal pin dma");
+                    } else {
+                        uint8_t* hd = hbuf + (size_t) j * gqa_slot_stride_;
+                        if (stream_stage_) stage_copy_streaming(hd, stolen_one[j].src, xfer_bytes);
+                        else std::memcpy(hd, stolen_one[j].src, xfer_bytes);
+                        ck(cudaMemcpyAsync(dst, hd, xfer_bytes, cudaMemcpyHostToDevice, cst), "dec steal dma");
+                    }
+                }
+            }
+            if (need_ring) ck(cudaEventRecord((cudaEvent_t) ev_stage_ring_[0], cst), "dec steal ring ev");
+            ck(cudaEventRecord((cudaEvent_t) ev_copy_done_, cst), "dec steal copy done");
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_copy_done_, 0), "dec steal wait copy");
+            kernels::MmvqSlots up{}, down{};
+            for (int j = 0; j < ns; ++j) {
+                up.w[j] = (const uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_;
+                up.x[j] = xq_lat_;
+                up.y[j] = dec_hid_ + (size_t) (nc_res + j) * (size_t) n_ff_expert_;
+                cw[nc_res + j] = stolen_one[j].w;
+            }
+            const bool one_up =
+                ns > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, ns, latent_, n_ff_expert_, st_);
+            if (!one_up)
+                for (int j = 0; j < ns; ++j)
+                    kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
+            nemochonk::sqrelu_q8_1(dec_hid_ + (size_t) nc_res * (size_t) n_ff_expert_,
+                                   (uint8_t*) dec_hid_q8_ + (size_t) nc_res * q8h, ns * n_ff_expert_, 16.0f, st_);
+            for (int j = 0; j < ns; ++j) {
+                down.w[j] = (const uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_ + L.gu2();
+                down.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) (nc_res + j) * q8h;
+                down.y[j] = dec_out_ + (size_t) (nc_res + j) * (size_t) latent_;
+            }
+            const bool one_down =
+                ns > 1 && kernels::native_mmvq_slots((int) L.d_type, down, ns, n_ff_expert_, latent_, st_);
+            if (!one_down)
+                for (int j = 0; j < ns; ++j)
+                    kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
+                                         st_);
+            if (ev_stage_free_) ck(cudaEventRecord((cudaEvent_t) ev_stage_free_, cs(st_)), "dec steal stage free");
+        }
+        const int nc = nc_res + ns;
         if (pmode) {
             if (ps) ck(cudaStreamSynchronize(cs(st_)), "profile");
             nemo_prof_add(21, nemo_now_ms() - g0);
@@ -1853,6 +1966,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
 
         dec_cpu_.clear();
         dec_routes_.clear();
+        dec_cold_routes_.clear();
+        dec_steal_routes_.clear();
         dec_exp_cnt_.assign((size_t) n_expert_, 0);
         for (int t = 0; t < n; ++t) {
             for (int k = 0; k < n_used_; ++k) {
@@ -1862,71 +1977,138 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 const size_t ui = (size_t) il * (size_t) n_expert_ + (size_t) e;
                 if (ui < use_.size()) ++use_[ui];
                 if (n_swap_ > 0 && ui < recent_.size()) recent_[ui] += 1.f;
+                ++dec_exp_cnt_[(size_t) e];
                 if (L.slot[(size_t) e]) {
                     dec_routes_.push_back({e, t, w});
-                    ++dec_exp_cnt_[(size_t) e];
+                    ++stats_.gpu_experts;
+                } else {
+                    dec_cold_routes_.push_back({e, t, w});
+                }
+            }
+        }
+        const size_t xfer_bytes = L.gu2() + L.d_bytes;
+        const bool can_steal = dec_stage_ != nullptr && dec_steal_max_ > 0 && gqa_copy_st_ != nullptr &&
+                               h_stage_ring_[0] != nullptr && L.u_bytes == 0 && xfer_bytes <= gqa_slot_stride_ &&
+                               kernels::native_mmvq_supported((int) L.gu_type) &&
+                               kernels::native_mmvq_supported((int) L.d_type);
+        struct StealCand {
+            int e, cnt;
+            const uint8_t* src;
+            bool pinned;
+        };
+        StealCand steal_list[kStageBatchSlots];
+        int n_steal_exp = 0;
+        if (!dec_cold_routes_.empty()) {
+            const int total_cold_routes = (int) dec_cold_routes_.size();
+            if (can_steal && total_cold_routes >= 3) {
+                dec_steal_slot_.assign((size_t) n_expert_, -1);
+                std::vector<StealCand> cands;
+                cands.reserve(32);
+                int uniq_cold = 0;
+                for (const DecRoute& rt : dec_cold_routes_) {
+                    if (dec_steal_slot_[(size_t) rt.e] != -1) continue;
+                    dec_steal_slot_[(size_t) rt.e] = -2;   // seen
+                    ++uniq_cold;
+                    bool pinned = false;
+                    if (const uint8_t* src = dec_steal_src(il, rt.e, pinned)) {
+                        cands.push_back({rt.e, dec_exp_cnt_[(size_t) rt.e], src, pinned});
+                    }
+                }
+                std::sort(cands.begin(), cands.end(), [](const StealCand& a, const StealCand& b) {
+                    if (a.cnt != b.cnt) return a.cnt > b.cnt;
+                    if (a.pinned != b.pinned) return a.pinned;
+                    return a.e < b.e;
+                });
+                int stolen_routes = 0;
+                for (const StealCand& c : cands) {
+                    if (n_steal_exp >= dec_steal_max_) break;
+                    const int rem_routes = total_cold_routes - stolen_routes - c.cnt;
+                    const bool ok = (c.cnt >= 2 && (rem_routes >= 1 || c.cnt >= 3)) ||
+                                    (uniq_cold >= 3 && n_steal_exp < uniq_cold / 2 && rem_routes >= 2);
+                    if (!ok) continue;
+                    dec_steal_slot_[(size_t) c.e] = n_steal_exp;
+                    steal_list[n_steal_exp++] = c;
+                    stolen_routes += c.cnt;
+                }
+            }
+            for (int j = 0; j < n_steal_exp; ++j) touch_pool_slot(il, steal_list[j].e, /*promote=*/true);
+            for (const DecRoute& rt : dec_cold_routes_) {
+                if (n_steal_exp > 0 && dec_steal_slot_[(size_t) rt.e] >= 0) {
+                    dec_steal_routes_.push_back(rt);
                     ++stats_.gpu_experts;
                 } else {
                     CpuExpert c{};
-                    if (const uint8_t* wp = warm_pin_has(il, e)) {
+                    // Keep pool_ hits pointing at L.exp_gate so pool_take() updates SLRU tick/ref/prot instead of skipping them.
+                    if (const uint8_t* wp = warm_pin_has(il, rt.e)) {
                         c.gate = c.up = wp;
                         c.down = wp + L.gu2();
-                    } else if (const uint8_t* p = pool_has(il, e)) {
-                        c.gate = c.up = p;
-                        c.down = p + L.gu2();
-                    } else if (const uint8_t* m = mirror(il, e)) {
+                    } else if (const uint8_t* m = mirror(il, rt.e)) {
                         c.gate = c.up = m;
                         c.down = m + L.gu2();
                     } else {
-                        c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
-                        c.down = L.exp_down + (size_t) e * L.d_bytes;
+                        c.gate = c.up = L.exp_gate + (size_t) rt.e * L.gu_stride;
+                        c.down = L.exp_down + (size_t) rt.e * L.d_bytes;
                     }
-                    c.weight = w;
-                    c.row = t;
+                    c.weight = rt.w;
+                    c.row = rt.tok;
                     dec_cpu_.push_back(c);
                     ++stats_.cpu_experts;
                 }
             }
         }
-        // Enqueue cold-pool reads BEFORE building GPU descriptors and launching resident experts.
+        // Enqueue cold-pool reads BEFORE building GPU descriptors and launching resident experts or stealing DMA.
         begin_decode_cpu_reads(L, il);
 
-        const int nc = (int) dec_routes_.size();
+        const int nc_res = (int) dec_routes_.size();
+        const int nc_steal = (int) dec_steal_routes_.size();
+        const int nc = nc_res + nc_steal;
         const double g0 = pmode ? nemo_now_ms() : 0.0;
         if (nc > 0) {
-            // Partition resident routes into single-token experts [0..n_single) and grouped multi-token experts
-            // [n_single..nc). Multi-token experts share one MXFP4 weight read across all tokens hitting that expert.
+            // Partition resident routes into [0..nc_res) and stolen routes into [nc_res..nc), each split into
+            // single-token experts (batched via MmvqSlots) and multi-token groups (batched via multi-col native_mmvq).
             dec_grouped_.resize((size_t) nc);
             dec_groups_.clear();
+            dec_steal_groups_.clear();
             dec_exp_off_.assign((size_t) n_expert_, -1);
-            int n_single = 0;
-            for (const DecRoute& rt : dec_routes_)
-                if (dec_exp_cnt_[(size_t) rt.e] == 1) dec_grouped_[(size_t) n_single++] = rt;
-            int cursor = n_single;
-            int gather_n = 0;
-            for (const DecRoute& rt : dec_routes_) {
-                const int cnt = dec_exp_cnt_[(size_t) rt.e];
-                if (cnt > 1 && dec_exp_off_[(size_t) rt.e] < 0) {
-                    dec_exp_off_[(size_t) rt.e] = cursor;
-                    dec_groups_.push_back({rt.e, cursor, cnt, gather_n});
-                    cursor += cnt;
-                    gather_n += cnt;
+            int n_res_single = 0, n_steal_single = 0, gather_total = 0;
+            auto pack_partition = [&](const std::vector<DecRoute>& src, int base_off, int& out_single,
+                                      std::vector<DecGroup>& groups) {
+                int ns_part = 0;
+                for (const DecRoute& rt : src)
+                    if (dec_exp_cnt_[(size_t) rt.e] == 1) dec_grouped_[(size_t) (base_off + ns_part++)] = rt;
+                out_single = ns_part;
+                int cursor = base_off + ns_part;
+                for (const DecRoute& rt : src) {
+                    const int cnt = dec_exp_cnt_[(size_t) rt.e];
+                    if (cnt > 1 && dec_exp_off_[(size_t) rt.e] < 0) {
+                        dec_exp_off_[(size_t) rt.e] = cursor;
+                        groups.push_back({rt.e, cursor, cnt, gather_total});
+                        cursor += cnt;
+                        gather_total += cnt;
+                    }
                 }
-            }
-            dec_exp_cur_ = dec_exp_off_;
-            for (const DecRoute& rt : dec_routes_) {
-                if (dec_exp_cnt_[(size_t) rt.e] > 1) {
-                    const int pos_slot = dec_exp_cur_[(size_t) rt.e]++;
-                    dec_grouped_[(size_t) pos_slot] = rt;
+                dec_exp_cur_ = dec_exp_off_;
+                for (const DecRoute& rt : src) {
+                    if (dec_exp_cnt_[(size_t) rt.e] > 1) {
+                        const int pos_slot = dec_exp_cur_[(size_t) rt.e]++;
+                        dec_grouped_[(size_t) pos_slot] = rt;
+                    }
                 }
-            }
+            };
+            if (nc_res > 0) pack_partition(dec_routes_, 0, n_res_single, dec_groups_);
+            if (nc_steal > 0) pack_partition(dec_steal_routes_, nc_res, n_steal_single, dec_steal_groups_);
 
             // Fill pinned descriptor metadata (gather token IDs + per-token combine CSR) and upload in one H2D copy.
             int32_t* h_gather = (int32_t*) (dec_meta_h_ + dec_off_gather_);
             int32_t* h_tok_off = (int32_t*) (dec_meta_h_ + dec_off_tok_off_);
             int32_t* h_pos_idx = (int32_t*) (dec_meta_h_ + dec_off_pos_idx_);
             float* h_pos_w = (float*) (dec_meta_h_ + dec_off_pos_w_);
-            for (int i = 0; i < gather_n; ++i) h_gather[i] = dec_grouped_[(size_t) (n_single + i)].tok;
+            for (const DecGroup& gr : dec_groups_)
+                for (int j = 0; j < gr.count; ++j)
+                    h_gather[gr.gather_off + j] = dec_grouped_[(size_t) (gr.start + j)].tok;
+            for (const DecGroup& gr : dec_steal_groups_)
+                for (int j = 0; j < gr.count; ++j)
+                    h_gather[gr.gather_off + j] = dec_grouped_[(size_t) (gr.start + j)].tok;
             dec_tok_cnt_.assign((size_t) n, 0);
             for (int i = 0; i < nc; ++i) ++dec_tok_cnt_[(size_t) dec_grouped_[(size_t) i].tok];
             h_tok_off[0] = 0;
@@ -1946,57 +2128,105 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const size_t q8l = kernels::native_q8_1_bytes(latent_);
             const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
 
-            if (gather_n > 0)
-                nemochonk::gather_q8_1_rows(xq_lat_, d_gather, gather_n, latent_ / 32, dec_xq_pack_, st_);
+            if (gather_total > 0)
+                nemochonk::gather_q8_1_rows(xq_lat_, d_gather, gather_total, latent_ / 32, dec_xq_pack_, st_);
 
-            // Up projections: single-token experts via MmvqSlots (chunks of kMmvqSlotsMax), multi-token via ncols=m.
-            for (int s0 = 0; s0 < n_single; s0 += kernels::kMmvqSlotsMax) {
-                const int cnt = std::min(kernels::kMmvqSlotsMax, n_single - s0);
-                kernels::MmvqSlots up{};
-                for (int j = 0; j < cnt; ++j) {
-                    const DecRoute& rt = dec_grouped_[(size_t) (s0 + j)];
-                    up.w[j] = L.slot[(size_t) rt.e];
-                    up.x[j] = (const uint8_t*) xq_lat_ + (size_t) rt.tok * q8l;
-                    up.y[j] = dec_hid_ + (size_t) (s0 + j) * (size_t) n_ff_expert_;
+            auto run_partition = [&](int base_off, int part_nc, int n_single, const std::vector<DecGroup>& groups,
+                                     auto&& weight_ptr) {
+                for (int s0 = 0; s0 < n_single; s0 += kernels::kMmvqSlotsMax) {
+                    const int cnt = std::min(kernels::kMmvqSlotsMax, n_single - s0);
+                    kernels::MmvqSlots up{};
+                    for (int j = 0; j < cnt; ++j) {
+                        const DecRoute& rt = dec_grouped_[(size_t) (base_off + s0 + j)];
+                        up.w[j] = weight_ptr(rt.e);
+                        up.x[j] = (const uint8_t*) xq_lat_ + (size_t) rt.tok * q8l;
+                        up.y[j] = dec_hid_ + (size_t) (base_off + s0 + j) * (size_t) n_ff_expert_;
+                    }
+                    const bool one =
+                        cnt > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, cnt, latent_, n_ff_expert_, st_);
+                    if (!one)
+                        for (int j = 0; j < cnt; ++j)
+                            kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1,
+                                                 st_);
                 }
-                const bool one =
-                    cnt > 1 && kernels::native_mmvq_slots((int) L.gu_type, up, cnt, latent_, n_ff_expert_, st_);
-                if (!one)
-                    for (int j = 0; j < cnt; ++j)
-                        kernels::native_mmvq((int) L.gu_type, up.w[j], up.x[j], up.y[j], latent_, n_ff_expert_, 1, st_);
-            }
-            for (const DecGroup& gr : dec_groups_) {
-                kernels::native_mmvq((int) L.gu_type, L.slot[(size_t) gr.e],
-                                     (const uint8_t*) dec_xq_pack_ + (size_t) gr.gather_off * q8l,
-                                     dec_hid_ + (size_t) gr.start * (size_t) n_ff_expert_, latent_, n_ff_expert_,
-                                     gr.count, st_);
-            }
-
-            // Fused activation + Q8_1 quantization across all nc resident routes in one launch.
-            nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, nc * n_ff_expert_, 16.0f, st_);
-
-            // Down projections: single-token via MmvqSlots, multi-token via ncols=m.
-            for (int s0 = 0; s0 < n_single; s0 += kernels::kMmvqSlotsMax) {
-                const int cnt = std::min(kernels::kMmvqSlotsMax, n_single - s0);
-                kernels::MmvqSlots down{};
-                for (int j = 0; j < cnt; ++j) {
-                    const DecRoute& rt = dec_grouped_[(size_t) (s0 + j)];
-                    down.w[j] = (const uint8_t*) L.slot[(size_t) rt.e] + L.gu2();
-                    down.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) (s0 + j) * q8h;
-                    down.y[j] = dec_out_ + (size_t) (s0 + j) * (size_t) latent_;
+                for (const DecGroup& gr : groups) {
+                    kernels::native_mmvq((int) L.gu_type, weight_ptr(gr.e),
+                                         (const uint8_t*) dec_xq_pack_ + (size_t) gr.gather_off * q8l,
+                                         dec_hid_ + (size_t) gr.start * (size_t) n_ff_expert_, latent_, n_ff_expert_,
+                                         gr.count, st_);
                 }
-                const bool one =
-                    cnt > 1 && kernels::native_mmvq_slots((int) L.d_type, down, cnt, n_ff_expert_, latent_, st_);
-                if (!one)
-                    for (int j = 0; j < cnt; ++j)
-                        kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
-                                             st_);
-            }
-            for (const DecGroup& gr : dec_groups_) {
-                kernels::native_mmvq((int) L.d_type, (const uint8_t*) L.slot[(size_t) gr.e] + L.gu2(),
-                                     (const uint8_t*) dec_hid_q8_ + (size_t) gr.start * q8h,
-                                     dec_out_ + (size_t) gr.start * (size_t) latent_, n_ff_expert_, latent_, gr.count,
-                                     st_);
+                nemochonk::sqrelu_q8_1(dec_hid_ + (size_t) base_off * (size_t) n_ff_expert_,
+                                       (uint8_t*) dec_hid_q8_ + (size_t) base_off * q8h, part_nc * n_ff_expert_, 16.0f,
+                                       st_);
+                for (int s0 = 0; s0 < n_single; s0 += kernels::kMmvqSlotsMax) {
+                    const int cnt = std::min(kernels::kMmvqSlotsMax, n_single - s0);
+                    kernels::MmvqSlots down{};
+                    for (int j = 0; j < cnt; ++j) {
+                        const DecRoute& rt = dec_grouped_[(size_t) (base_off + s0 + j)];
+                        down.w[j] = (const uint8_t*) weight_ptr(rt.e) + L.gu2();
+                        down.x[j] = (const uint8_t*) dec_hid_q8_ + (size_t) (base_off + s0 + j) * q8h;
+                        down.y[j] = dec_out_ + (size_t) (base_off + s0 + j) * (size_t) latent_;
+                    }
+                    const bool one =
+                        cnt > 1 && kernels::native_mmvq_slots((int) L.d_type, down, cnt, n_ff_expert_, latent_, st_);
+                    if (!one)
+                        for (int j = 0; j < cnt; ++j)
+                            kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_,
+                                                 1, st_);
+                }
+                for (const DecGroup& gr : groups) {
+                    kernels::native_mmvq((int) L.d_type, (const uint8_t*) weight_ptr(gr.e) + L.gu2(),
+                                         (const uint8_t*) dec_hid_q8_ + (size_t) gr.start * q8h,
+                                         dec_out_ + (size_t) gr.start * (size_t) latent_, n_ff_expert_, latent_,
+                                         gr.count, st_);
+                }
+            };
+            // Launch resident GPU experts FIRST so the GPU runs while workers_ stage stolen cold experts in parallel.
+            if (nc_res > 0)
+                run_partition(0, nc_res, n_res_single, dec_groups_,
+                              [&](int e) -> const void* { return L.slot[(size_t) e]; });
+            if (nc_steal > 0) {
+                const cudaStream_t cst = cs(gqa_copy_st_);
+                bool need_ring = false;
+                for (int j = 0; j < n_steal_exp; ++j)
+                    if (!steal_list[j].pinned) need_ring = true;
+                if (need_ring) ck(cudaEventSynchronize((cudaEvent_t) ev_stage_ring_[0]), "dec steal ring wait");
+                if (ev_stage_free_) ck(cudaStreamWaitEvent(cst, (cudaEvent_t) ev_stage_free_, 0), "dec steal stage free");
+                uint8_t* hbuf = h_stage_ring_[0];
+                if (need_ring && n_steal_exp >= 2 && workers_) {
+                    workers_->run(n_steal_exp, [&](int j) {
+                        if (steal_list[j].pinned) return;
+                        uint8_t* hd = hbuf + (size_t) j * gqa_slot_stride_;
+                        if (stream_stage_) stage_copy_streaming(hd, steal_list[j].src, xfer_bytes);
+                        else std::memcpy(hd, steal_list[j].src, xfer_bytes);
+                    });
+                    for (int j = 0; j < n_steal_exp; ++j) {
+                        uint8_t* dst = (uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_;
+                        const uint8_t* src_p =
+                            steal_list[j].pinned ? steal_list[j].src : (hbuf + (size_t) j * gqa_slot_stride_);
+                        ck(cudaMemcpyAsync(dst, src_p, xfer_bytes, cudaMemcpyHostToDevice, cst), "dec steal dma");
+                    }
+                } else {
+                    for (int j = 0; j < n_steal_exp; ++j) {
+                        uint8_t* dst = (uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_;
+                        if (steal_list[j].pinned) {
+                            ck(cudaMemcpyAsync(dst, steal_list[j].src, xfer_bytes, cudaMemcpyHostToDevice, cst),
+                               "dec steal pin dma");
+                        } else {
+                            uint8_t* hd = hbuf + (size_t) j * gqa_slot_stride_;
+                            if (stream_stage_) stage_copy_streaming(hd, steal_list[j].src, xfer_bytes);
+                            else std::memcpy(hd, steal_list[j].src, xfer_bytes);
+                            ck(cudaMemcpyAsync(dst, hd, xfer_bytes, cudaMemcpyHostToDevice, cst), "dec steal dma");
+                        }
+                    }
+                }
+                if (need_ring) ck(cudaEventRecord((cudaEvent_t) ev_stage_ring_[0], cst), "dec steal ring ev");
+                ck(cudaEventRecord((cudaEvent_t) ev_copy_done_, cst), "dec steal copy done");
+                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_copy_done_, 0), "dec steal wait copy");
+                run_partition(nc_res, nc_steal, n_steal_single, dec_steal_groups_, [&](int e) -> const void* {
+                    return (const uint8_t*) dec_stage_ + (size_t) dec_steal_slot_[(size_t) e] * gqa_slot_stride_;
+                });
+                if (ev_stage_free_) ck(cudaEventRecord((cudaEvent_t) ev_stage_free_, cs(st_)), "dec steal stage free");
             }
         }
         if (pmode) {
@@ -2463,6 +2693,33 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             if (stream_stage_) stage_copy_streaming(dst, src, bytes);
             else std::memcpy(dst, src, bytes);
         };
+        // Zero-I/O prefill-to-pool deposit: keep the hottest cold experts read during prefill directly inside pool_
+        // (up to 75% of this layer's fair share of pool_ slots) so decode hits RAM immediately instead of re-reading NVMe.
+        static const bool pool_deposit_on = [] {
+            const char* v = std::getenv("STRATA_NEMO_POOL_DEPOSIT");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        std::vector<uint8_t> want_dep;
+        size_t dep_cls = 0;
+        const bool do_deposit = pool_deposit_on && pool_ != nullptr && !pool_sizes_.empty() && !block_pass_ &&
+                                n >= 128 && L.u_bytes == 0 && il < (int) pool_size_of_.size();
+        if (do_deposit) {
+            dep_cls = pool_size_of_[(size_t) il];
+            size_t n_moe_cls = 0;
+            for (size_t li = 0; li < layers_.size() && li < pool_size_of_.size(); ++li)
+                if (layers_[li].moe && pool_size_of_[li] == dep_cls) ++n_moe_cls;
+            const size_t dep_cap =
+                std::max<size_t>(16, (pool_sizes_[dep_cls].n * 3 / 4) / std::max<size_t>(1, n_moe_cls));
+            want_dep.assign((size_t) n_expert_, 0);
+            size_t marked = 0;
+            for (const StreamCand& c : sc) {
+                if (marked >= dep_cap) break;
+                if (c.uses < 2) continue;
+                want_dep[(size_t) c.e] = 1;
+                ++marked;
+            }
+            ++pool_now_;
+        }
         int turn = 0;
         for (size_t wv = 0; wv < waves.size(); ++wv) {
             auto& copy_list = waves[wv].copies;
@@ -2497,19 +2754,53 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     const size_t total_copy = staged_list.size();
                     for (size_t b0 = 0; b0 < total_copy; b0 += (size_t) kStageBatchSlots) {
                         const size_t cnt = std::min((size_t) kStageBatchSlots, total_copy - b0);
+                        int32_t dep_slot[kStageBatchSlots];
+                        for (size_t j = 0; j < cnt; ++j) {
+                            dep_slot[j] = -1;
+                            if (!do_deposit) continue;
+                            const int e = staged_list[b0 + j].second;
+                            if (!want_dep[(size_t) e]) continue;
+                            if (pool_has(il, e) != nullptr) {
+                                touch_pool_slot(il, e, /*promote=*/true);
+                                continue;
+                            }
+                            if (mirror(il, e) != nullptr) continue;
+                            const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                            if (!kept_.empty() && kept_[x]) continue;
+                            if (pool_of_[x] >= 0) continue;   // in-flight
+                            const size_t v = pool_victim(il);
+                            if (v == SIZE_MAX) continue;
+                            if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
+                            pool_who_[v] = (int64_t) x;
+                            pool_of_[x] = (int32_t) v;
+                            pool_state_[v].store(1, std::memory_order_release);
+                            pool_tick_[v] = pool_now_;
+                            pool_ref_[v] = 1;
+                            if (!pool_prot_[v]) {
+                                pool_prot_[v] = 1;
+                                ++pool_sizes_[dep_cls].nprot;
+                            }
+                            dep_slot[j] = (int32_t) v;
+                        }
                         ck(cudaEventSynchronize((cudaEvent_t) ev_stage_ring_[turn]), "stage ring wait");
                         uint8_t* hbuf = h_stage_ring_[turn];
                         workers_->run((int) (2 * cnt), [&](int task) {
                             const size_t j = (size_t) (task >> 1);
                             const bool is_down = (task & 1) != 0;
                             const int e = staged_list[b0 + j].second;
-                            const uint8_t* in = pool_has(il, e);
-                            if (!in) in = mirror(il, e);
+                            const uint8_t* in = dep_slot[j] >= 0 ? nullptr : pool_has(il, e);
+                            if (!in && dep_slot[j] < 0) in = mirror(il, e);
                             const bool mapped =
                                 mapper_done_.load(std::memory_order_acquire) && mapped_expert(il, (size_t) e);
                             uint8_t* dst = hbuf + j * gqa_slot_stride_ + (is_down ? L.gu2() : 0);
                             const size_t bytes = is_down ? L.d_bytes : L.gu_bytes;
-                            if (in) {
+                            if (dep_slot[j] >= 0) {
+                                uint8_t* pdst = pool_at((size_t) dep_slot[j]) + (is_down ? L.gu2() : 0);
+                                const uint8_t* src = is_down ? (L.exp_down + (size_t) e * L.d_bytes)
+                                                             : (L.exp_gate + (size_t) e * L.gu_stride);
+                                if (mapped || !read_file(pdst, src, bytes)) std::memcpy(pdst, src, bytes);
+                                put_buf(dst, pdst, bytes);
+                            } else if (in) {
                                 put_buf(dst, in + (is_down ? L.gu2() : 0), bytes);
                             } else {
                                 const uint8_t* src = is_down ? (L.exp_down + (size_t) e * L.d_bytes)
@@ -2517,6 +2808,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                 if (mapped || !read_file(dst, src, bytes)) put_buf(dst, src, bytes);
                             }
                         });
+                        for (size_t j = 0; j < cnt; ++j)
+                            if (dep_slot[j] >= 0) pool_state_[(size_t) dep_slot[j]].store(0, std::memory_order_release);
                         ensure_stage_wait();
                         for (size_t j = 0; j < cnt; ++j) {
                             uint8_t* dst =

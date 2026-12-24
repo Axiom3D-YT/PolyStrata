@@ -114,6 +114,27 @@ private:
         const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
         return idx < warm_pin_.size() ? warm_pin_[idx] : nullptr;
     }
+    const uint8_t* dec_steal_src(int il, int e, bool& is_pinned) const noexcept {
+        if (const uint8_t* wp = warm_pin_has(il, e)) {
+            is_pinned = true;
+            return wp;
+        }
+        is_pinned = false;
+        if (const uint8_t* p = pool_has(il, e)) return p;
+        if (const uint8_t* m = mirror(il, e)) return m;
+        return nullptr;
+    }
+    void touch_pool_slot(int il, int e, bool promote) noexcept {
+        if (!pool_ || pool_of_.empty()) return;
+        const int32_t s = pool_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+        if (s < 0 || pool_state_[(size_t) s].load(std::memory_order_acquire) != 0) return;
+        if (promote && !pool_prot_[(size_t) s]) {
+            pool_prot_[(size_t) s] = 1;
+            ++pool_sizes_[pool_size_of_[(size_t) il]].nprot;
+        }
+        pool_tick_[(size_t) s] = pool_now_;
+        pool_ref_[(size_t) s] = 1;
+    }
     void begin_decode_cpu_reads(const Layer& L, int il);
     void finish_decode_cpu_experts(const Layer& L, int il, int n, const float* h_lat_in, float* h_lat_out);
     void ensure_mtp_leviathan_scratch();
@@ -176,6 +197,14 @@ private:
     };
     std::vector<DecRoute> dec_routes_, dec_grouped_;
     std::vector<DecGroup> dec_groups_;
+    // Decode cold-expert stealing: small permanent device staging buffer (default 4 slots = ~12.8 MiB) that lets
+    // the idle GPU stream RAM-resident cold misses in parallel with CPU workers on miss-heavy decode layers.
+    static constexpr int kDecStealMax = 4;
+    void* dec_stage_ = nullptr;
+    int dec_steal_max_ = kDecStealMax;
+    std::vector<int> dec_steal_slot_;
+    std::vector<DecRoute> dec_cold_routes_, dec_steal_routes_;
+    std::vector<DecGroup> dec_steal_groups_;
 
     // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
     static constexpr int kGpuRouteChunk = 512;
