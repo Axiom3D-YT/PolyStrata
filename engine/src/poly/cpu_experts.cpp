@@ -46,10 +46,23 @@ void mxfp4_q8_0_prep_sign(int n, int rows, const void* const* a, uint8_t* const*
 }  // namespace detail
 #endif
 
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX2
+namespace detail {
+void dot_mxfp4_q8_0_rows_avx2(int n, int rows, float* s, const void* w, const void* const* a);
+void dot_mxfp4_q8_0_rows_scaled_avx2(int n, int rows, float* s, const void* w, const void* const* a,
+                                     const float* const* dy);
+void dot_mxfp4_q8_0_x4_avx2(int n, float out[4], const void* w_base, size_t row_bytes, const void* vy);
+}  // namespace detail
+#endif
+
 quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept {
 #ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
     if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
         return detail::dot_mxfp4_q8_0_rows;
+#endif
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX2
+    if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
+        return detail::dot_mxfp4_q8_0_rows_avx2;
 #endif
 #ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
     if (type == quant::Type::IQ2_XS && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
@@ -62,6 +75,10 @@ Mxfp4RowsScalesFn cpu_dot_rows_scales(quant::Type type, quant::Arith arith) noex
 #ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX512
     if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx512))
         return detail::dot_mxfp4_q8_0_rows_scaled;
+#endif
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX2
+    if (type == quant::Type::MXFP4 && arith == quant::Arith::Avx2 && quant::isa_ok(quant::Isa::Avx2))
+        return detail::dot_mxfp4_q8_0_rows_scaled_avx2;
 #endif
     (void) type, (void) arith;
     return nullptr;
@@ -210,6 +227,10 @@ Rows rows_of(int type) {
     // table keeps) need not give dot's bits.  cpu_x4_test checks that each one taken here does.
     const Q::DotX4Kernel* x4 = Q::dot_x4_kernel(t->type, arith, dot->isa);
     if (x4 != nullptr && x4->isa == dot->isa) r.x4 = x4->fn;
+#ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX2
+    if (r.x4 == nullptr && t->type == Q::Type::MXFP4 && arith == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2))
+        r.x4 = detail::dot_mxfp4_q8_0_x4_avx2;
+#endif
     r.act = act->fn;
     r.blck = t->blck;
     r.act_blck = a->blck;

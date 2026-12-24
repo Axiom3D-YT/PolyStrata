@@ -987,6 +987,58 @@ __global__ void decode_moe_combine_norm_q8_kernel(const float* __restrict__ gpu_
     }
 }
 
+__global__ void gather_q8_1_rows_kernel(const uint32_t* __restrict__ src, const int32_t* __restrict__ tok_ids,
+                                        int count, int words_per_row, uint32_t* __restrict__ dst) {
+    const int row = (int) blockIdx.x;
+    if (row >= count) return;
+    const int tok = tok_ids[row];
+    const uint32_t* s = src + (size_t) tok * (size_t) words_per_row;
+    uint32_t* d = dst + (size_t) row * (size_t) words_per_row;
+    for (int i = (int) threadIdx.x; i < words_per_row; i += (int) blockDim.x) d[i] = s[i];
+}
+
+__global__ void decode_moe_combine_norm_batch_kernel(const float* __restrict__ gpu_out,
+                                                     const int32_t* __restrict__ tok_off,
+                                                     const int32_t* __restrict__ pos_idx,
+                                                     const float* __restrict__ pos_w,
+                                                     const float* __restrict__ cpu_out,
+                                                     const float* __restrict__ norm_w, float* __restrict__ out_f32,
+                                                     void* __restrict__ out_q8, int n_tokens, int latent, float eps) {
+    extern __shared__ float sh_x[];
+    __shared__ float part[kWarp];
+    const int t = (int) blockIdx.x;
+    if (t >= n_tokens) return;
+    const int tid = (int) threadIdx.x;
+    const int b0 = tok_off ? tok_off[t] : 0;
+    const int b1 = tok_off ? tok_off[t + 1] : 0;
+    float ss = 0.0f;
+    for (int d = tid; d < latent; d += (int) blockDim.x) {
+        float acc = 0.0f;
+        for (int i = b0; i < b1; ++i)
+            acc += pos_w[i] * gpu_out[(size_t) pos_idx[i] * (size_t) latent + (size_t) d];
+        if (cpu_out) acc += cpu_out[(size_t) t * (size_t) latent + (size_t) d];
+        sh_x[d] = acc;
+        ss += acc * acc;
+    }
+    ss = block_sum_n(ss, part);
+    const float scale = 1.0f / sqrtf(ss / (float) latent + eps);
+    for (int d = tid; d < latent; d += (int) blockDim.x) {
+        const float val = sh_x[d] * scale * norm_w[d];
+        sh_x[d] = val;
+        if (out_f32) out_f32[(size_t) t * (size_t) latent + (size_t) d] = val;
+    }
+    if (out_q8) {
+        __syncthreads();
+        const int warp = tid >> 5, lane = tid & 31;
+        const int nw = (int) (blockDim.x >> 5);
+        const int nb = latent / 32;
+        for (int b = warp; b < nb; b += nw) {
+            const int local_i = b * 32 + lane;
+            q81_store(sh_x[local_i], t * latent + local_i, out_q8);
+        }
+    }
+}
+
 __global__ void store_f16_3_kernel(const float* __restrict__ k, const float* __restrict__ v,
                                    const float* __restrict__ ik, uint16_t* __restrict__ kc,
                                    uint16_t* __restrict__ vc, uint16_t* __restrict__ ic, int kv_dim, int idx_dim,
@@ -1236,6 +1288,24 @@ void decode_moe_combine_norm(const float* gpu_out, const float* weights, int nc,
     decode_moe_combine_norm_f32_kernel<<<1, 256, (size_t) latent * sizeof(float), (cudaStream_t) stream>>>(
         gpu_out, w, nc, cpu_out, norm_w, out, latent, eps);
     check_launch("decode_moe_combine_norm");
+}
+
+void gather_q8_1_rows(const void* src_q8, const int32_t* tok_ids, int count, int n_blocks, void* dst_q8, void* stream) {
+    if (count <= 0 || n_blocks <= 0) return;
+    const int words_per_row = n_blocks * 9;   // 36 bytes / 4 = 9 uint32_t per Q8_1 block
+    gather_q8_1_rows_kernel<<<(unsigned) count, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint32_t*>(src_q8), tok_ids, count, words_per_row, static_cast<uint32_t*>(dst_q8));
+    check_launch("gather_q8_1_rows");
+}
+
+void decode_moe_combine_norm_batch(const float* gpu_out, const int32_t* tok_off, const int32_t* pos_idx,
+                                   const float* pos_w, const float* cpu_out, const float* norm_w, float* out_f32,
+                                   void* out_q8, int n_tokens, int latent, float eps, void* stream) {
+    if (n_tokens <= 0 || latent <= 0) return;
+    decode_moe_combine_norm_batch_kernel<<<(unsigned) n_tokens, 256, (size_t) latent * sizeof(float),
+                                           (cudaStream_t) stream>>>(gpu_out, tok_off, pos_idx, pos_w, cpu_out, norm_w,
+                                                                    out_f32, out_q8, n_tokens, latent, eps);
+    check_launch("decode_moe_combine_norm_batch");
 }
 
 bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, int nc, const float* cpu_out,

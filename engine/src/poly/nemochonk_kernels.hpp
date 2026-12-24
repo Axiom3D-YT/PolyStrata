@@ -62,6 +62,17 @@ void decode_moe_combine_norm_q8(const float* gpu_out, const float* weights, int 
 void decode_moe_combine_norm(const float* gpu_out, const float* weights, int nc, const float* cpu_out,
                              const float* norm_w, float* out, int latent, float eps, void* stream);
 
+/// Multi-token decode (n = 2..16): gather Q8_1 rows from src_q8[tok_ids[i]] into dst_q8[i].
+/// `n_blocks` is the number of 32-value Q8_1 blocks per row (row stride = n_blocks * 36 bytes).
+void gather_q8_1_rows(const void* src_q8, const int32_t* tok_ids, int count, int n_blocks, void* dst_q8, void* stream);
+
+/// Multi-token decode MoE epilogue: for each token t in 0..n_tokens-1, sums pos_w[i] * gpu_out[pos_idx[i]] over
+/// i in [tok_off[t], tok_off[t+1]) plus cpu_out[t] (when non-null), applies RMSNorm(norm_w), and writes out_f32
+/// (when non-null) and/or Q8_1 blocks into out_q8 (when non-null).
+void decode_moe_combine_norm_batch(const float* gpu_out, const int32_t* tok_off, const int32_t* pos_idx,
+                                   const float* pos_w, const float* cpu_out, const float* norm_w, float* out_f32,
+                                   void* out_q8, int n_tokens, int latent, float eps, void* stream);
+
 /// Decode MoE epilogue all in one launch: weighted sum of the resident outputs and CPU output, routed RMS norm,
 /// Q8_1 image, latent_up Q8_0 projection and the hc3 wide-residual write of fo + latent_up.  Returns false (nothing
 /// launched) when a condition does not hold; the caller runs the separate steps then.

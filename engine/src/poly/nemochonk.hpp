@@ -30,11 +30,17 @@ protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
+    void prepare_lm_head() override;
     void on_loaded() override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return true; }
     void alloc_caches() override;
     void assign_scratch() override;
+    bool scratch_layouts() const override { return true; }
+    void on_keep_truncate(int64_t new_pos, int kept, int win) override;
+    void on_after_keep(int64_t new_pos) override;
+    void on_reset() override;
+    void on_end_read() override;
     int widest() const override;
     int streams() const override { return 3; }
     void layer_head(Layer& L, int il, int n) override;
@@ -47,6 +53,8 @@ protected:
     void load_extra(const uint8_t* src, int64_t pos) override { (void) src, (void) pos; }
     void block_rows(int64_t pos, int n) override;
     void draft_step(int32_t token, int i) override;
+    bool pick_guess(Likeliest* out) override;
+    void on_draft_picked(int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
 
@@ -97,6 +105,19 @@ private:
     BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
+    void route_sigmoid_cached(const Layer& L, int il, const float* logits, int* ids, float* w, float* tmp,
+                              float bias, int k0) const;
+    void route_sigmoid_consensus(const Layer& L, int il, const float* logits_base, int m, int* ids_out,
+                                 float* w_out) const;
+    const uint8_t* warm_pin_has(int il, int e) const noexcept {
+        if (warm_pin_.empty()) return nullptr;
+        const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        return idx < warm_pin_.size() ? warm_pin_[idx] : nullptr;
+    }
+    void begin_decode_cpu_reads(const Layer& L, int il);
+    void finish_decode_cpu_experts(const Layer& L, int il, int n, const float* h_lat_in, float* h_lat_out);
+    void ensure_mtp_leviathan_scratch();
+    void repack_q8_planes();
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
 
@@ -134,14 +155,27 @@ private:
     float* dec_rl_lat_ = nullptr;   ///< decode: router logits | latent input, contiguous for one D2H copy
     void *xq_lat_ = nullptr, *xq_hid_ = nullptr, *xq_short_ = nullptr;
     bool decode_wrote_hc3_ = false;
-    // Decode's batched cached experts and CPU output staging (n == 1).
+    // Decode's batched cached experts and CPU output staging (n == 1..kDecFastMax).
+    static constexpr int kDecFastMax = 16;
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
-    void* dec_hid_q8_ = nullptr;
+    void *dec_hid_q8_ = nullptr, *dec_xq_pack_ = nullptr;
+    uint8_t *dec_meta_ = nullptr, *dec_meta_h_ = nullptr;
+    size_t dec_meta_bytes_ = 0, dec_off_gather_ = 0, dec_off_tok_off_ = 0, dec_off_pos_idx_ = 0, dec_off_pos_w_ = 0;
     void* moe_ev_ = nullptr;
     float *h_dec_log_ = nullptr, *h_dec_lat_ = nullptr, *h_dec_cpu_ = nullptr;   // pinned (hmalloc)
     std::vector<int32_t> dec_ids_;
     std::vector<float> dec_w_, dec_tmp_;
     std::vector<CpuExpert> dec_cpu_;
+    std::vector<int> dec_exp_cnt_, dec_exp_off_, dec_exp_cur_, dec_tok_cnt_, dec_tok_cur_;
+    struct DecRoute {
+        int e, tok;
+        float w;
+    };
+    struct DecGroup {
+        int e, start, count, gather_off;
+    };
+    std::vector<DecRoute> dec_routes_, dec_grouped_;
+    std::vector<DecGroup> dec_groups_;
 
     // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
     static constexpr int kGpuRouteChunk = 512;
@@ -163,27 +197,57 @@ private:
     size_t gqa_off_bounds_ = 0, gqa_off_at_up_ = 0, gqa_off_at_down_ = 0, gqa_off_tok_ = 0, gqa_off_w_ = 0,
            gqa_off_tok_off_ = 0, gqa_off_pos_idx_ = 0, gqa_off_pos_w_ = 0;
     size_t gqa_desc_chunk_bytes_ = 0, gqa_desc_bytes_ = 0, gqa_max_chunks_ = 0;
-    float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr;   // pinned prompt input/output staging
+    float *h_prompt_in_ = nullptr, *h_prompt_out_ = nullptr, *h_prompt_log_ = nullptr;   // pinned prompt staging
     std::vector<CpuExpert> prompt_ce_;
     std::vector<int> g_counts_, g_off_, g_cursor_, g_tok_count_, g_tok_cursor_, g_ch_exp_, g_ch_cnt_;
     std::vector<int32_t> g_all_exp_, g_all_tok_, g_grouped_tok_, g_all_w_;   // g_all_w_ bits of float
     std::vector<float> g_all_wf_, g_grouped_w_;
     std::vector<PromptGroup> g_groups_;
     std::vector<PromptChunk> g_chunks_;
-    // Streamed cold experts: a device ring of expert slots filled asynchronously from host RAM while the CPU
-    // computes the low-use experts; the card runs the streamed experts through the same grouped int8 GEMM.
+    // Streamed cold experts: a VMM-lendable device staging buffer (0 MiB during decode, lent from the expert cache
+    // during prompt reads) filled via double-buffered pinned host staging + multi-threaded pool_has/read_file/streaming
+    // stores and true async pinned H2D DMA.
+    static constexpr int kStageBatchSlots = 8;
+    Mapped gqa_stage_map_;
     void* gqa_stage_ = nullptr;
     void* gqa_copy_st_ = nullptr;
-    size_t gqa_stage_slots_ = 0, gqa_slot_stride_ = 0;
+    uint8_t* h_stage_ring_[2] = {nullptr, nullptr};
+    void* ev_stage_ring_[2] = {nullptr, nullptr};
+    void* ev_copy_done_ = nullptr;
+    void* ev_stage_free_ = nullptr;
+    size_t gqa_stage_slots_ = 0, gqa_stage_cap_slots_ = 0, gqa_stage_bytes_ = 0, gqa_slot_stride_ = 0;
+    bool gqa_stage_vmm_ = false;
     int stage_layer_ = -1, stage_epoch_ = 0;
     std::vector<int> stage_slot_exp_, stage_slot_epoch_;
     bool stream_on_ = true;
-    int stream_min_uses_ = 12;
+    int stream_min_uses_ = 0;
     std::vector<int> s_counts_, s_off_, s_cursor_, s_slot_, s_cpu_counts_;
     std::vector<int32_t> s_all_exp_, s_all_tok_, s_grouped_tok_;
     std::vector<float> s_all_wf_, s_grouped_w_;
     std::vector<PromptGroup> s_groups_;
     bool caches_ready_ = false;
+
+    // Opt-in curated/Q4_0 draft head (--draft-vocab-file / --draft-head-q4), 2-bit shortlist draft head
+    // (--draft-screen), and Leviathan stochastic MTP scratch.
+    std::vector<int32_t> draft_vocab_ids_;
+    int32_t* mtp_dvocab_ = nullptr;
+    void* mtp_head_q4_ = nullptr;
+    void* mtp_head_q4_act_ = nullptr;
+    void* mtp_head_sub_ = nullptr;
+    int mtp_head_rows_ = 0;
+    bool mtp_screen_active_ = false;
+    void* screen_table_ = nullptr;
+    void* screen_scratch_ = nullptr;
+    float* screen_top_val_ = nullptr;
+    int32_t* screen_top_tok_ = nullptr;
+    int64_t screen_rows_ = 0;
+    void* mtp_topk_scratch_ = nullptr;
+    int32_t* d_mtp_q_ids_ = nullptr;
+    float* d_mtp_q_p_ = nullptr;
+    int32_t* h_mtp_q_ids_ = nullptr;
+    float* h_mtp_q_p_ = nullptr;
+    int mtp_draw_slot_ = 0;
+    bool mtp_drew_stochastic_ = false;
 
     // BasinKV (opt_.basinkv): replaces flat FP16 K/V/idx caches with hot VRAM slab + compressed host pool.
     std::shared_ptr<BasinKvBlockStore> basin_store_;
