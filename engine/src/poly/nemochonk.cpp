@@ -533,11 +533,19 @@ void Nemochonk::prepare_lm_head() {
                          mtp_head_rows_, n_vocab_, mtp_dvocab_ ? ", curated vocab" : "",
                          (double) q4_bytes / 1048576.0, (double) ((size_t) n_rows * orig_row_bytes) / 1048576.0);
 #if !defined(STRATA_USE_HIP)
-        } else if (q4_draft_head_indexed_supported(output_.type)) {
+        } else if (q4_draft_head_indexed_supported(output_.type) ||
+                   (output_.type == 23u && (n_embd_ % 256) == 0)) {
             mtp_head_rows_ = (int) n_rows;
             std::fprintf(stderr,
                          "strata-poly: nemochonk: MTP curated draft vocab (%d/%d rows, zero-copy indexed, %.2f MiB "
                          "index; target output.weight untouched)\n",
+                         mtp_head_rows_, n_vocab_, (double) (n_rows * sizeof(int32_t)) / 1048576.0);
+#else
+        } else if (output_.type == 23u && (n_embd_ % 256) == 0) {
+            mtp_head_rows_ = (int) n_rows;
+            std::fprintf(stderr,
+                         "strata-poly: nemochonk: MTP curated draft vocab (%d/%d rows, zero-copy indexed IQ4_XS, %.2f "
+                         "MiB index; target output.weight untouched)\n",
                          mtp_head_rows_, n_vocab_, (double) (n_rows * sizeof(int32_t)) / 1048576.0);
 #endif
         } else {
@@ -2290,13 +2298,18 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         ColdOne stolen_one[kStageBatchSlots];
         int ns = 0;
         bool stolen_mark[64] = {};
-        if (can_steal && n_cold >= 3) {
-            const int max_steal = std::min(dec_steal_max_, n_cold / 2);
-            // Pass 1: zero-copy warm_pin_ experts; Pass 2: RAM pool/mirror/kept experts (prioritize sync ranks first).
-            for (int pass = 0; pass < 2 && ns < max_steal; ++pass) {
+        if (can_steal && n_cold > 0) {
+            // Pass 1: always steal zero-copy warm_pin_ experts (PCIe DMA + GPU beats CPU even for 1-2 cold misses).
+            for (int i = 0; i < n_cold && ns < dec_steal_max_; ++i) {
+                if (stolen_mark[i] || !cold_one[i].src.up || !cold_one[i].src.pinned) continue;
+                stolen_mark[i] = true;
+                stolen_one[ns++] = cold_one[i];
+            }
+            // Pass 2: steal non-pinned RAM pool/mirror/kept experts when miss-heavy (n_cold >= 3).
+            if (n_cold >= 3) {
+                const int max_steal = std::min(dec_steal_max_, n_cold / 2);
                 for (int i = 0; i < n_cold && ns < max_steal; ++i) {
                     if (stolen_mark[i] || !cold_one[i].src.up) continue;
-                    if ((pass == 0) != cold_one[i].src.pinned) continue;
                     stolen_mark[i] = true;
                     stolen_one[ns++] = cold_one[i];
                 }
@@ -2584,7 +2597,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         int n_steal_exp = 0;
         if (!dec_cold_routes_.empty()) {
             const int total_cold_routes = (int) dec_cold_routes_.size();
-            if (can_steal && total_cold_routes >= 3) {
+            if (can_steal) {
                 dec_steal_slot_.assign((size_t) n_expert_, -1);
                 std::vector<StealCand> cands;
                 cands.reserve(32);
@@ -2597,16 +2610,19 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     if (ss.up) cands.push_back({rt.e, dec_exp_cnt_[(size_t) rt.e], ss});
                 }
                 std::sort(cands.begin(), cands.end(), [](const StealCand& a, const StealCand& b) {
-                    if (a.cnt != b.cnt) return a.cnt > b.cnt;
                     if (a.src.pinned != b.src.pinned) return a.src.pinned;
+                    if (a.cnt != b.cnt) return a.cnt > b.cnt;
                     return a.e < b.e;
                 });
                 int stolen_routes = 0;
                 for (const StealCand& c : cands) {
                     if (n_steal_exp >= dec_steal_max_) break;
                     const int rem_routes = total_cold_routes - stolen_routes - c.cnt;
-                    const bool ok = (c.cnt >= 2 && (rem_routes >= 1 || c.cnt >= 3)) ||
-                                    (uniq_cold >= 3 && n_steal_exp < uniq_cold / 2 && rem_routes >= 2);
+                    const bool ok =
+                        c.src.pinned ||
+                        (total_cold_routes >= 3 &&
+                         ((c.cnt >= 2 && (rem_routes >= 1 || c.cnt >= 3)) ||
+                          (uniq_cold >= 3 && n_steal_exp < uniq_cold / 2 && rem_routes >= 2)));
                     if (!ok) continue;
                     dec_steal_slot_[(size_t) c.e] = n_steal_exp;
                     steal_list[n_steal_exp++] = c;
@@ -3916,6 +3932,13 @@ void Nemochonk::draft_step(int32_t token, int i) {
         return;
     }
     if (mtp_dvocab_) {
+        if (!mtp_head_sub_ && output_.type == 23u && (n_embd_ % 256) == 0) {
+            kernels::native_quantize_q8_1(own, xq_, n_embd_, 1, st_);
+            nemochonk::indexed_iq4_xs_gemv(output_.p, mtp_dvocab_, xq_, logits_, n_embd_, mtp_head_rows_, st_);
+            if (output_.scale != 1.0f) axpy(logits_, output_.scale, logits_, mtp_head_rows_, false, st_);
+            finish_logits(logits_, 1);
+            return;
+        }
 #if !defined(STRATA_USE_HIP)
         if (!mtp_head_sub_ && q4_draft_head_indexed_supported(output_.type)) {
             if (!float_matrix(output_.type)) kernels::native_quantize_q8_1(own, xq_, n_embd_, 1, st_);

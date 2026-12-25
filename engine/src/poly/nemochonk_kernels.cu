@@ -3161,4 +3161,94 @@ void mxfp4_mmvq_groups(const Mxfp4Group* d_groups, int n_groups, int n_in, int n
     check_launch("mxfp4_mmvq_groups");
 }
 
+// ---------------------------------------------------------------- zero-copy indexed IQ4_XS draft head GEMV
+
+namespace {
+
+struct Iq4XsBlockM {
+    __half d;
+    uint16_t scales_h;
+    uint8_t scales_l[4];
+    uint8_t qs[128];
+};
+static_assert(sizeof(Iq4XsBlockM) == 136, "iq4_xs block size");
+
+// Register-immediate codebook lookup for GGML IQ4_NL/IQ4_XS:
+// {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}.
+__device__ __forceinline__ int2 iq4nl_lookup_q4(int q4) {
+    constexpr uint32_t t0 = 0xbfad9881u;  // -127, -104, -83, -65
+    constexpr uint32_t t1 = 0xf6eaddcfu;  // -49, -35, -22, -10
+    constexpr uint32_t t2 = 0x26190d01u;  // 1, 13, 25, 38
+    constexpr uint32_t t3 = 0x71594535u;  // 53, 69, 89, 113
+#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    const uint32_t q_even = (uint32_t) q4;
+    const uint32_t q_odd = (uint32_t) q4 >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, q_odd & 0x07070707u);
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+#else
+    uint32_t tmp[2];
+    const uint32_t sel_lh = 0x32103210u | (((uint32_t) q4 & 0x88888888u) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16u * i;
+        const uint32_t low = __byte_perm(t0, t1, (uint32_t) q4 >> shift);
+        const uint32_t high = __byte_perm(t2, t3, (uint32_t) q4 >> shift);
+        tmp[i] = __byte_perm(low, high, sel_lh >> shift);
+    }
+    return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420u), (int) __byte_perm(tmp[0], tmp[1], 0x7531u));
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+    indexed_iq4_xs_gemv_kernel(const Iq4XsBlockM* __restrict__ w, const int32_t* __restrict__ ids,
+                               const Q81BlockM* __restrict__ xq, float* __restrict__ y, int n_in, int count) {
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int out_row = (int) blockIdx.x * 4 + warp;
+    if (out_row >= count) return;
+
+    const int src_row = ids[out_row];
+    const int nb = n_in >> 8;  // n_in / 256
+    const Iq4XsBlockM* w_row = w + (size_t) src_row * (size_t) nb;
+    const int total_sb = nb * 8;
+    float acc = 0.0f;
+
+    for (int sb = lane; sb < total_sb; sb += 32) {
+        const int kb = sb >> 3;
+        const int is = sb & 7;
+        const Iq4XsBlockM* b = w_row + kb;
+        const Q81BlockM* xb = xq + sb;
+        const int* q8 = reinterpret_cast<const int*>(xb->qs);
+        const uint8_t* qs = b->qs + is * 16;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q4 = mxfp4_load_int_b1(qs, j);
+            const int2 v = iq4nl_lookup_q4(q4);
+            sumi = STRATA_DP4A(v.x, q8[j], sumi);
+            sumi = STRATA_DP4A(v.y, q8[j + 4], sumi);
+        }
+        const int ls = ((b->scales_l[is >> 1] >> ((is & 1) << 2)) & 0x0f) | (((b->scales_h >> (is << 1)) & 0x03) << 4);
+        const float d = __half2float(b->d) * __low2float(xb->ds);
+        acc += d * (float) (sumi * (ls - 32));
+    }
+    const float total = warp_sum(acc);
+    if (lane == 0) y[out_row] = total;
+}
+
+}  // namespace
+
+void indexed_iq4_xs_gemv(const void* w, const int32_t* ids, const void* xq, float* y, int n_in, int count,
+                         void* stream) {
+    if (count <= 0 || n_in <= 0) return;
+    const unsigned blocks = (unsigned) ((count + 3) / 4);
+    indexed_iq4_xs_gemv_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Iq4XsBlockM*>(w), ids, static_cast<const Q81BlockM*>(xq), y, n_in, count);
+    check_launch("indexed_iq4_xs_gemv");
+}
+
 }  // namespace strata::poly::nemochonk

@@ -201,6 +201,11 @@ struct Mxfp4Group {
 /// columns in ONE kernel launch (reading each MXFP4 weight block once per group). Portable CUDA & HIP.
 void mxfp4_mmvq_groups(const Mxfp4Group* d_groups, int n_groups, int n_in, int n_out, void* stream);
 
+/// Zero-copy curated-vocab indexed IQ4_XS x Q8_1 GEMV for 1-column MTP draft head (avoids duplicating 100+ MiB of
+/// output.weight rows when target LM head is GGML type 23 / IQ4_XS). Portable CUDA & HIP.
+void indexed_iq4_xs_gemv(const void* w, const int32_t* ids, const void* xq, float* y, int n_in, int count,
+                         void* stream);
+
 /// Sparse/dense MQA attention for NemoChonk.  K and V caches are fp16 rows of head_dim floats.
 /// For query row t: if t < dense_rows, attends keys 0..pos+t (causal); otherwise attends the top_k indices in
 /// sel[t * sel_stride ...].  out is [rows, n_head * head_dim].  `partial` is scratch of `partial_floats` floats
