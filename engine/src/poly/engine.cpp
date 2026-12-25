@@ -5701,9 +5701,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (!parse_dense_requant(o.dense_requant, dt, dhead))
             throw std::runtime_error("--dense-requant takes q4_k, q4_0, q5_0, q5_k or iq4_nl (with optional +head "
                                      "suffix), not \"" + o.dense_requant + "\"");
-        if (!qwen4)
-            throw std::runtime_error("--dense-requant is supported for qwen4exp models only; this is a '" + name +
-                                     "' model");
+        if (!qwen4 && name != "nemochonk")
+            throw std::runtime_error("--dense-requant is supported for qwen4exp and nemochonk models only; this is a '" +
+                                     name + "' model");
     }
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
@@ -5974,11 +5974,11 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             std::vector<uint8_t> q(out);
             std::vector<float> f(rows * (size_t) n_in);
             const uint8_t* src = (const uint8_t*) home(*t).data(*t);
-            Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
+            Workers pool(std::max(1u, std::thread::hardware_concurrency()));
             for (size_t r0 = 0; r0 < (size_t) n_out; r0 += rows) {
                 const size_t m = std::min(rows, (size_t) n_out - r0);
-                pool.run((int) ((m + 255) / 256), [&](int k) {
-                    const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
+                pool.run((int) ((m + 63) / 64), [&](int k) {
+                    const size_t a = (size_t) k * 64, b = std::min(m, a + 64);
                     type_to_floats(t->type, src + (r0 + a) * in_row, f.data() + a * n_in, (int64_t) ((b - a) * n_in));
                     quantize(f.data() + a * n_in, q.data() + (r0 + a) * row, (int64_t) ((b - a) * n_in));
                 });

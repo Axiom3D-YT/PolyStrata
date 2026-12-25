@@ -2709,6 +2709,114 @@ void idx_score_f16(const float* q, const float* w, const uint16_t* keys, float* 
     check_launch("idx_score_f16");
 }
 
+__device__ __forceinline__ uint32_t nemo_idx_key(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+__device__ __forceinline__ int nemo_block_excl_scan(int v, int* part, int* total) {
+    const int lane = (int) (threadIdx.x & 31);
+    const int wid = (int) (threadIdx.x >> 5);
+    const int nw = (int) (blockDim.x >> 5);
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) part[wid] = x;
+    __syncthreads();
+    if (wid == 0) {
+        int wv = lane < nw ? part[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, wv, o);
+            if (lane >= o) wv += y;
+        }
+        if (lane < nw) part[lane] = wv;
+    }
+    __syncthreads();
+    const int base = wid > 0 ? part[wid - 1] : 0;
+    *total = part[nw - 1];
+    __syncthreads();
+    return base + x - v;
+}
+
+// Fast O(N) top-K radix selector for NemoChonk DSA attention (kpool=1, 512 threads, 16 KiB static smem, 0 dynamic smem):
+// selects the exact same top-n_top positions as idx_select_kernel (identical tie-breaking: lower position wins) but
+// writes directly to sel in ascending position order without the O(n_top^2) re-ranking loop (4.2M compares/token saved)
+// and without per-launch cudaFuncSetAttribute calls. Portable CUDA & HIP.
+__global__ void __launch_bounds__(512)
+idx_select_fast_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
+                       int n_top, long long pos) {
+    __shared__ int hist[16][256];
+    __shared__ int part[16];
+    __shared__ int pick[2];
+    const long long at = pos + (long long) blockIdx.x;
+    const int n_pool = (int) (at + 1);
+    int32_t* sel_row = sel + (size_t) blockIdx.x * (size_t) sel_stride;
+    if (n_pool <= n_top) {
+        for (int i = (int) threadIdx.x; i < n_top; i += 512) sel_row[i] = i < n_pool ? i : -1;
+        return;
+    }
+    const float* s = score + (size_t) blockIdx.x * (size_t) score_stride;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    uint32_t cut = 0, mask = 0;
+    int want = n_top;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int d = lane; d < 256; d += 32) hist[wid][d] = 0;
+        __syncwarp();
+        for (int i = tid; i < n_pool; i += 512) {
+            const uint32_t k = nemo_idx_key(s[i]);
+            if ((k & mask) == cut) atomicAdd(&hist[wid][(k >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        if (tid < 256) {
+            int t = 0;
+#pragma unroll
+            for (int w = 0; w < 16; ++w) t += hist[w][tid];
+            hist[0][tid] = t;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int d = 255, above = 0;
+            for (; d > 0 && above + hist[0][d] < want; --d) above += hist[0][d];
+            pick[0] = d;
+            pick[1] = above;
+        }
+        __syncthreads();
+        cut |= (uint32_t) pick[0] << shift;
+        mask |= 255u << shift;
+        want -= pick[1];
+        __syncthreads();
+    }
+    const int per = (n_pool + 511) / 512;
+    const int lo = tid * per;
+    const int hi = min(lo + per, n_pool);
+    int g = 0, e = 0;
+    for (int i = lo; i < hi; ++i) {
+        const uint32_t k = nemo_idx_key(s[i]);
+        g += (k > cut);
+        e += (k == cut);
+    }
+    int g_all = 0, e_all = 0;
+    const int g0 = nemo_block_excl_scan(g, part, &g_all);
+    int e0 = nemo_block_excl_scan(e, part, &e_all);
+    const int need = n_top - g_all;
+    int out = g0 + min(e0, need);
+    for (int i = lo; i < hi; ++i) {
+        const uint32_t k = nemo_idx_key(s[i]);
+        if (k > cut || (k == cut && e0++ < need)) {
+            if (out < n_top) sel_row[out++] = i;
+        }
+    }
+}
+
 void idx_score4(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
                 int64_t pos, float wscale, void* stream) {
     if (rows <= 0) return;
@@ -2736,6 +2844,14 @@ void idx_score4(const float* q, const float* w, const uint16_t* keys, float* sco
     idx_score4_prompt_kernel<<<grid, (unsigned) warps * 32, 0, s>>>(q, w, keys, score, score_stride, rows,
                                                                    (long long) pos, wscale);
     check_launch("idx_score4 prompt");
+}
+
+void idx_select_fast(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int64_t pos,
+                     int rows, void* stream) {
+    if (rows <= 0 || n_top <= 0) return;
+    idx_select_fast_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(score, score_stride, sel, sel_stride,
+                                                                               n_top, (long long) pos);
+    check_launch("idx_select_fast");
 }
 
 void i8_quantize_q8(const float* x, const int32_t* ids, long long ld, int rows, int K, void* xq, void* stream) {
@@ -2917,6 +3033,132 @@ bool attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
     }
     check_launch("attend");
     return false;
+}
+
+// ---------------------------------------------------------------- batched multi-group MXFP4 MMVQ (decode/verify MoE)
+
+namespace {
+
+__device__ __forceinline__ int mxfp4_load_int_b1(const uint8_t* p, int i32) {
+    const int o = i32 * 4;
+    return (int) ((uint32_t) p[o] | ((uint32_t) p[o + 1] << 8) | ((uint32_t) p[o + 2] << 16) |
+                  ((uint32_t) p[o + 3] << 24));
+}
+
+__device__ __forceinline__ float mxfp4_e8m0_half(uint8_t e) {
+    return __uint_as_float(e == 0 ? 0x00400000u : ((uint32_t) e << 23)) * 0.5f;
+}
+
+// Register-immediate codebook lookup for MXFP4 doubled E2M1 values:
+// {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}.
+// Low nibbles of 4 bytes -> .x (elements 0..3 / 8..11), high nibbles -> .y (elements 16..19 / 24..27).
+__device__ __forceinline__ int2 mxfp4_lookup_q4(int q4) {
+    constexpr uint32_t t0 = 0x03020100u;  // 0, 1, 2, 3
+    constexpr uint32_t t1 = 0x0c080604u;  // 4, 6, 8, 12
+    constexpr uint32_t t2 = 0xfdfeff00u;  // 0, -1, -2, -3
+    constexpr uint32_t t3 = 0xf4f8fafcu;  // -4, -6, -8, -12
+#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    const uint32_t q_even = (uint32_t) q4;
+    const uint32_t q_odd = (uint32_t) q4 >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(t1, t0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(t1, t0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(t3, t2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(t3, t2, q_odd & 0x07070707u);
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+#else
+    uint32_t tmp[2];
+    const uint32_t sel_lh = 0x32103210u | (((uint32_t) q4 & 0x88888888u) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16u * i;
+        const uint32_t low = __byte_perm(t0, t1, (uint32_t) q4 >> shift);
+        const uint32_t high = __byte_perm(t2, t3, (uint32_t) q4 >> shift);
+        tmp[i] = __byte_perm(low, high, sel_lh >> shift);
+    }
+    return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420u), (int) __byte_perm(tmp[0], tmp[1], 0x7531u));
+#endif
+}
+
+template <int NC>
+__device__ __forceinline__ void mxfp4_group_dot_cols(const uint8_t* __restrict__ w_row,
+                                                     const Q81BlockM* __restrict__ x_base, float* __restrict__ y_base,
+                                                     int row, int n_out, int nb, int lane, int blk_lane, int iqs,
+                                                     int c0, int nc_actual) {
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    for (int kb = blk_lane; kb < nb; kb += 16) {
+        const uint8_t* b = w_row + (size_t) kb * 17u;
+        const float dw = mxfp4_e8m0_half(b[0]);
+        const uint8_t* qs = b + 1;
+        const int2 v0 = mxfp4_lookup_q4(mxfp4_load_int_b1(qs, iqs));
+        const int2 v1 = mxfp4_lookup_q4(mxfp4_load_int_b1(qs, iqs + 1));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < nc_actual) {
+                const Q81BlockM* xb = x_base + (size_t) (c0 + c) * (size_t) nb + (size_t) kb;
+                const int* q8 = reinterpret_cast<const int*>(xb->qs) + iqs;
+                int sumi = STRATA_DP4A(v0.x, q8[0], 0);
+                sumi = STRATA_DP4A(v0.y, q8[4], sumi);
+                sumi = STRATA_DP4A(v1.x, q8[1], sumi);
+                sumi = STRATA_DP4A(v1.y, q8[5], sumi);
+                acc[c] += (dw * __low2float(xb->ds)) * (float) sumi;
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < nc_actual) {
+            const float s = warp_sum(acc[c]);
+            if (lane == 0) y_base[(size_t) (c0 + c) * (size_t) n_out + (size_t) row] = s;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+    mxfp4_mmvq_groups_kernel(const Mxfp4Group* __restrict__ groups, int n_groups, int n_in, int n_out) {
+    const int g = (int) blockIdx.y;
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int row = (int) blockIdx.x * 4 + warp;
+    if (g >= n_groups || row >= n_out) return;
+
+    const Mxfp4Group grp = groups[g];
+    const int ncols = grp.ncols;
+    if (ncols <= 0) return;
+
+    const int nb = n_in >> 5;
+    const int blk_lane = lane >> 1;
+    const int iqs = 2 * (lane & 1);
+    const uint8_t* w_row = static_cast<const uint8_t*>(grp.w) + (size_t) row * (size_t) nb * 17u;
+    const Q81BlockM* x_base = static_cast<const Q81BlockM*>(grp.x);
+    float* y_base = grp.y;
+
+    if (ncols == 1) {
+        mxfp4_group_dot_cols<1>(w_row, x_base, y_base, row, n_out, nb, lane, blk_lane, iqs, 0, 1);
+    } else if (ncols == 2) {
+        mxfp4_group_dot_cols<2>(w_row, x_base, y_base, row, n_out, nb, lane, blk_lane, iqs, 0, 2);
+    } else if (ncols <= 4) {
+        mxfp4_group_dot_cols<4>(w_row, x_base, y_base, row, n_out, nb, lane, blk_lane, iqs, 0, ncols);
+    } else if (ncols <= 8) {
+        mxfp4_group_dot_cols<8>(w_row, x_base, y_base, row, n_out, nb, lane, blk_lane, iqs, 0, ncols);
+    } else {
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            const int nc = ncols - c0 < 8 ? (ncols - c0) : 8;
+            mxfp4_group_dot_cols<8>(w_row, x_base, y_base, row, n_out, nb, lane, blk_lane, iqs, c0, nc);
+        }
+    }
+}
+
+}  // namespace
+
+void mxfp4_mmvq_groups(const Mxfp4Group* d_groups, int n_groups, int n_in, int n_out, void* stream) {
+    if (n_groups <= 0 || n_in <= 0 || n_out <= 0) return;
+    dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_groups);
+    mxfp4_mmvq_groups_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(d_groups, n_groups, n_in, n_out);
+    check_launch("mxfp4_mmvq_groups");
 }
 
 }  // namespace strata::poly::nemochonk

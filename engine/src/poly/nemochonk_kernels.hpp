@@ -167,6 +167,8 @@ void gdp_gate_norm(const float* o, const float* gate, const float* ssm_norm, flo
 /// Indexer keys are fp16 rows of 128 values.
 void idx_score4(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int rows,
                 int64_t pos, float wscale, void* stream);
+void idx_select_fast(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int64_t pos,
+                     int rows, void* stream);
 
 /// The same scores for other head counts (any head_dim handled as 128-value rows here; kept for fixtures).
 void idx_score_f16(const float* q, const float* w, const uint16_t* keys, float* score, int score_stride, int dim,
@@ -184,6 +186,20 @@ void sqrelu_i8_quantize_q8(const float* x, int rows, int K, void* xq, float limi
 /// w[i] * delta[idx[i]] (delta rows of `latent` floats).
 void gqa_reduce(const float* delta, const int32_t* tok_off, const int32_t* idx, const float* w, int n_tokens,
                 int latent, float* out, void* stream);
+
+/// One MXFP4 expert group descriptor for `mxfp4_mmvq_groups()` (contiguous `ncols` Q8_1 rows -> `ncols` FP32 rows).
+struct Mxfp4Group {
+    const void* w;
+    const void* x;
+    float* y;
+    int ncols;
+    int pad;
+};
+
+/// Batched multi-group MXFP4 x Q8_1 MMVQ for decode/verify MoE experts: evaluates `n_groups` expert matrices
+/// (`[n_out, n_in]` in GGML MXFP4, 17 bytes/32 values), each across its own `ncols >= 1` contiguous Q8_1 input
+/// columns in ONE kernel launch (reading each MXFP4 weight block once per group). Portable CUDA & HIP.
+void mxfp4_mmvq_groups(const Mxfp4Group* d_groups, int n_groups, int n_in, int n_out, void* stream);
 
 /// Sparse/dense MQA attention for NemoChonk.  K and V caches are fp16 rows of head_dim floats.
 /// For query row t: if t < dense_rows, attends keys 0..pos+t (causal); otherwise attends the top_k indices in

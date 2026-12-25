@@ -117,6 +117,35 @@ bool decode_q8_many(int n_in, const DecodeMat* mats, int count, const void* xq, 
     return true;
 }
 
+/// One launch for 1..8 projections of mixed quantized types (Q8_0, Q4_K, Q5_K, Q6_K) sharing one Q8_1 input across
+/// ncols = 1..8 (CUDA only; bitwise identical to separate native_mmvq calls).
+bool decode_mixed_many(int n_in, const DecodeMat* mats, int count, int ncols, const void* xq, void* stream) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (count < 1 || count > 8 || ncols < 1 || ncols > 8 || !xq) return false;
+    kernels::NativeMmvqMany m{};
+    int types[8] = {};
+    m.count = count;
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = mats[i].w;
+        if (!w || !w->p || w->scale != 1.0f || w->n_in != n_in || w->n_out <= 0 || !mats[i].y) return false;
+        types[i] = (int) w->type;
+        m.w[i] = w->p;
+        m.x_q8_1[i] = xq;
+        m.y[i] = mats[i].y;
+        m.n_out[i] = w->n_out;
+    }
+    if (ncols == 1) {
+        if (!kernels::native_mmvq_mixed_fits(types, m, n_in)) return false;
+        return kernels::native_mmvq_mixed(types, m, n_in, stream);
+    }
+    if (!kernels::native_mmvq_mixed_rows_fits(types, m, n_in, ncols)) return false;
+    return kernels::native_mmvq_mixed_rows(types, m, n_in, ncols, stream);
+#else
+    (void) n_in, (void) mats, (void) count, (void) ncols, (void) xq, (void) stream;
+    return false;
+#endif
+}
+
 const MetaValue* need_meta(const Shards& g, const char* key) {
     const MetaValue* v = g.get(key);
     if (!v) throw std::runtime_error(std::string("nemochonk: GGUF has no ") + key);
@@ -252,6 +281,24 @@ void Nemochonk::load_geometry() {
     // Parallel slots: each sequence has its own state and KV/index caches (Engine binds them a row at a time).
     if (opt_.kv_resident > 0) throw std::runtime_error("nemochonk: --kv-resident is not supported yet");
     if (const char* v = std::getenv("STRATA_NEMO_RO_VERIFY")) ro_verify_en_ = !(v[0] == '0');
+    dense_type_ = 0;
+    dense_requant_head_ = false;
+    if (!opt_.dense_requant.empty()) {
+        if (!parse_dense_requant(opt_.dense_requant, dense_type_, dense_requant_head_))
+            throw std::runtime_error("--dense-requant takes q4_k, q4_0, q5_0, q5_k or iq4_nl (with optional +head "
+                                     "suffix), not \"" +
+                                     opt_.dense_requant + "\"");
+        guess_type_ = dense_type_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        // Enable B6=2 (bitwise-exact 2-row-per-block multi-column MMVQ for Q4_K/Q5_K/Q6_K/IQ4_XS) on CUDA
+        // when dense weights are requantized, unless explicitly overridden by STRATA_B6_MMVQ_ROWS.
+        const char* b6_env = std::getenv("STRATA_B6_MMVQ_ROWS");
+        if ((!b6_env || !*b6_env) && prev_b6_rows_ < 0) {
+            prev_b6_rows_ = kernels::native_mmvq_b6_rows();
+            kernels::native_mmvq_set_b6_rows(2);
+        }
+#endif
+    }
 #endif
 }
 
@@ -277,11 +324,15 @@ void Nemochonk::load_layer(int il) {
     B.ffn = ffn_of_[(size_t) il];
     const bool is_draft = (il == n_layer_);
 
+    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) {
         return upload(tensor(il, n), blk(il, n), a, b, kF32);
     };
     auto mat = [&](const char* n, int64_t a, int64_t b) {
         return upload(tensor(il, n), blk(il, n), a, b, kAnyMat);
+    };
+    auto dmat = [&](const char* n, int64_t a, int64_t b) {
+        return upload(tensor(il, n), blk(il, n), a, b, dense_mat);
     };
 
     if (!next_ && !hc_head_read_.p)
@@ -305,11 +356,11 @@ void Nemochonk::load_layer(int il) {
         const int64_t hd = (int64_t) gdp_heads_ * gdp_dim_;
         const int64_t hv = (int64_t) gdp_heads_ * gdp_v_dim_;
         const int64_t rd = hd * gdp_r_, rv = hv * gdp_r_;
-        B.wq = mat("attn_q.weight", n_embd_, hd);
-        B.wk = mat("attn_k.weight", n_embd_, rd);
-        B.wv = mat("attn_v.weight", n_embd_, rv);
-        B.wg = mat("attn_gate.weight", n_embd_, hv);
-        B.wo = mat("attn_output.weight", hv, n_embd_);
+        B.wq = dmat("attn_q.weight", n_embd_, hd);
+        B.wk = dmat("attn_k.weight", n_embd_, rd);
+        B.wv = dmat("attn_v.weight", n_embd_, rv);
+        B.wg = dmat("attn_gate.weight", n_embd_, hv);
+        B.wo = dmat("attn_output.weight", hv, n_embd_);
         B.conv1d = f32("ssm_conv1d.weight", 4, gdp_channels_);
         B.alpha = mat("ssm_alpha.weight", n_embd_, gdp_heads_);
         B.beta = mat("ssm_beta.weight", n_embd_, (int64_t) gdp_heads_ * gdp_r_);
@@ -317,10 +368,10 @@ void Nemochonk::load_layer(int il) {
         B.ssm_dt = f32("ssm_dt.bias", gdp_heads_, 1);
         B.ssm_norm = f32("ssm_norm.weight", hv, 1);
     } else if (B.mixer == Mixer::kAttn) {
-        B.wq_a = mat("attn_q.weight", n_embd_, (int64_t) n_head_attn_ * head_dim_);
-        B.wk_a = mat("attn_k.weight", n_embd_, (int64_t) n_kv_attn_ * head_dim_);
-        B.wv_a = mat("attn_v.weight", n_embd_, (int64_t) n_kv_attn_ * head_dim_);
-        B.wo_a = mat("attn_output.weight", (int64_t) n_head_attn_ * head_dim_, n_embd_);
+        B.wq_a = dmat("attn_q.weight", n_embd_, (int64_t) n_head_attn_ * head_dim_);
+        B.wk_a = dmat("attn_k.weight", n_embd_, (int64_t) n_kv_attn_ * head_dim_);
+        B.wv_a = dmat("attn_v.weight", n_embd_, (int64_t) n_kv_attn_ * head_dim_);
+        B.wo_a = dmat("attn_output.weight", (int64_t) n_head_attn_ * head_dim_, n_embd_);
         if (!basinkv_on()) {
             B.idx_k = mat("indexer.attn_k.weight", n_embd_, idx_dim_);
             B.idx_k_norm = f32("indexer.k_norm.weight", idx_dim_, 1);
@@ -333,8 +384,8 @@ void Nemochonk::load_layer(int il) {
     }
 
     if (B.ffn == Ffn::kDense) {
-        B.ffn_up = mat("ffn_up.weight", n_embd_, n_ff_);
-        B.ffn_down = mat("ffn_down.weight", n_ff_, n_embd_);
+        B.ffn_up = dmat("ffn_up.weight", n_embd_, n_ff_);
+        B.ffn_down = dmat("ffn_down.weight", n_ff_, n_embd_);
     } else if (B.ffn == Ffn::kMoe) {
         B.ffn_pre_exp_norm = f32("ffn_pre_exp_norm.weight", n_embd_);
         if (!is_draft) B.hc_moe_read = f32("hc_moe_read.weight", kHc, 1);
@@ -735,9 +786,18 @@ void Nemochonk::alloc_caches() {
         o = al(o + max_r * sizeof(int32_t));
         dec_off_pos_w_ = o;
         o = al(o + max_r * sizeof(float));
+        dec_off_grp_up_ = o;
+        o = al(o + max_r * sizeof(nemochonk::Mxfp4Group));
+        dec_off_grp_down_ = o;
+        o = al(o + max_r * sizeof(nemochonk::Mxfp4Group));
+        dec_off_iq_tbl_ = o;
+        o = al(o + max_r * sizeof(const void*));
+        dec_off_iq_ids_ = o;
+        o = al(o + max_r * sizeof(int32_t));
         dec_meta_bytes_ = o;
         dec_meta_ = (uint8_t*) dmalloc(dec_meta_bytes_, "nemochonk decode moe meta");
         dec_meta_h_ = (uint8_t*) hmalloc(dec_meta_bytes_, "nemochonk decode moe meta host");
+        dec_iq_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "nemochonk decode iq group scratch");
         if (opt_.defer_rank >= 0 && !h_def_in_) {
             h_def_in_ = (float*) hmalloc((size_t) kDecFastMax * (size_t) latent_ * sizeof(float), "nemochonk defer in");
             h_def_out_ =
@@ -768,12 +828,6 @@ void Nemochonk::alloc_caches() {
         gqa_on_ = any_gqa && !(pgpu && pgpu[0] == '0');
         if (gqa_on_ && latent_ > 0 && n_ff_expert_ > 0) {
             const size_t chunk = (size_t) kGpuRouteChunk;
-            gqa_xq_in_ = dmalloc(chunk * (size_t) latent_ * 5 / 4 + 256, "nemochonk prompt xq in");
-            gqa_xq_hid_ = dmalloc(chunk * (size_t) n_ff_expert_ * 5 / 4 + 256, "nemochonk prompt xq hid");
-            gqa_hid_ = (float*) dmalloc(chunk * (size_t) n_ff_expert_ * sizeof(float), "nemochonk prompt hid");
-            gqa_delta_ = (float*) dmalloc(chunk * (size_t) latent_ * sizeof(float), "nemochonk prompt delta");
-            gqa_cpu_dev_ =
-                (float*) dmalloc(gqa_max_prompt_rows_ * (size_t) latent_ * sizeof(float), "nemochonk prompt cpu latent");
             auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
             size_t o = 0;
             gqa_off_bounds_ = o;
@@ -796,7 +850,8 @@ void Nemochonk::alloc_caches() {
             gqa_max_chunks_ = (gqa_max_prompt_rows_ * (size_t) n_used_ + chunk - 1) / chunk + 16;
             if (gqa_max_chunks_ < 16) gqa_max_chunks_ = 16;
             gqa_desc_bytes_ = gqa_desc_chunk_bytes_ * gqa_max_chunks_;
-            gqa_desc_ = (uint8_t*) dmalloc(gqa_desc_bytes_, "nemochonk prompt gpu descriptors");
+            // Device prompt buffers (gqa_xq_in_, gqa_xq_hid_, gqa_hid_, gqa_delta_, gqa_cpu_dev_, gqa_desc_) are
+            // assigned in assign_scratch() for prompt layouts (n >= 64) so decode pays 0 MiB VRAM for them.
             gqa_desc_h_ = (uint8_t*) hmalloc(gqa_desc_bytes_, "nemochonk prompt gpu descriptor staging");
             const char* sten = std::getenv("STRATA_NEMO_STREAM");
             if (sten && sten[0] == '0') stream_on_ = false;
@@ -899,6 +954,9 @@ void Nemochonk::alloc_caches() {
 Nemochonk::~Nemochonk() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     drain_nemo_defer(false);
+#if !defined(STRATA_USE_HIP)
+    if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
+#endif
     if (moe_ev_) cudaEventDestroy((cudaEvent_t) moe_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
@@ -991,6 +1049,37 @@ void Nemochonk::assign_scratch() {
         dec_hid_q8_ = (void*) fb((df_r * kernels::native_q8_1_bytes(n_ff_expert_) + 3) / 4);
         dec_xq_pack_ = (void*) fb((df_r * kernels::native_q8_1_bytes(latent_) + 3) / 4);
         lat_cpu_dev_ = fb(df * (size_t) latent_);
+        // Prompt-only grouped MoE + GDN MMA scratch: lent during prompt reads (n >= 64) and 0 MiB during decode.
+        if (n >= 64 && latent_ > 0 && n_ff_expert_ > 0) {
+            const size_t chunk = (size_t) kGpuRouteChunk;
+            const size_t max_rows = std::max<size_t>(n, (size_t) opt_.prompt_batch);
+            auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
+            size_t o = 0;
+            o = al(o + (size_t) (n_expert_ + 1) * sizeof(int32_t));
+            o = al(o + (size_t) n_expert_ * sizeof(int64_t));
+            o = al(o + (size_t) n_expert_ * sizeof(int64_t));
+            o = al(o + chunk * sizeof(int32_t));
+            o = al(o + chunk * sizeof(float));
+            o = al(o + (max_rows + 1) * sizeof(int32_t));
+            o = al(o + chunk * sizeof(int32_t));
+            o = al(o + chunk * sizeof(float));
+            const size_t max_chunks = std::max<size_t>(16u, (max_rows * (size_t) n_used_ + chunk - 1) / chunk + 16);
+            const size_t desc_bytes = o * max_chunks;
+            auto fbytes = [&](size_t b) { return (void*) fb((b + 255) / 4); };
+            gqa_xq_in_ = fbytes(chunk * (size_t) latent_ * 5 / 4 + 256);
+            gqa_xq_hid_ = fbytes(chunk * (size_t) n_ff_expert_ * 5 / 4 + 256);
+            gqa_hid_ = fb(chunk * (size_t) n_ff_expert_);
+            gqa_delta_ = fb(chunk * (size_t) latent_);
+            gqa_cpu_dev_ = fb(max_rows * (size_t) latent_);
+            gqa_desc_ = (uint8_t*) fbytes(desc_bytes);
+        } else {
+            gqa_xq_in_ = nullptr;
+            gqa_xq_hid_ = nullptr;
+            gqa_hid_ = nullptr;
+            gqa_delta_ = nullptr;
+            gqa_cpu_dev_ = nullptr;
+            gqa_desc_ = nullptr;
+        }
     }
 #endif
 }
@@ -1325,11 +1414,10 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
             {&B.wq, gdp_q_}, {&B.wk, gdp_k_}, {&B.wv, gdp_v_},
             {&B.wg, gdp_gate_}, {&B.alpha, alpha_buf}, {&B.beta, beta_buf},
         };
-        if (!(n == 1 && decode_q8_many(n_embd_, proj, 6, xq_, st_))) {
-            lin(B.wq, xn_, gdp_q_, n, xq_);
-            lin(B.wk, xn_, gdp_k_, n, xq_);
-            lin(B.wv, xn_, gdp_v_, n, xq_);
-            lin(B.wg, xn_, gdp_gate_, n, xq_);
+        if (!(n == 1 && decode_q8_many(n_embd_, proj, 6, xq_, st_)) &&
+            !(n <= 8 && decode_mixed_many(n_embd_, proj, 6, n, xq_, st_))) {
+            lin_pair(B.wq, B.wg, xn_, gdp_q_, gdp_gate_, n, xq_);
+            lin_pair(B.wk, B.wv, xn_, gdp_k_, gdp_v_, n, xq_);
             lin_pair(B.alpha, B.beta, xn_, alpha_buf, beta_buf, n, xq_);
         }
     }
@@ -1543,7 +1631,8 @@ void Nemochonk::attn_basinkv(Block& B, int il, int n, int64_t pos) {
 #endif
     if (!did_proj) {
         const DecodeMat attn_proj[3] = {{&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}};
-        if (!(n == 1 && decode_q8_many(n_embd_, attn_proj, 3, xq_, st_))) {
+        if (!(n == 1 && decode_q8_many(n_embd_, attn_proj, 3, xq_, st_)) &&
+            !(n <= 8 && decode_mixed_many(n_embd_, attn_proj, 3, n, xq_, st_))) {
             lin(B.wq_a, xn_, q_, n, xq_);
             lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
         }
@@ -1661,6 +1750,9 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         if (n == 1 && decode_q8_many(n_embd_, attn_proj, n_mats, xq_, st_)) {
             did_proj = true;
             did_idx_proj = need_idx_q;
+        } else if (n <= 8 && decode_mixed_many(n_embd_, attn_proj, n_mats, n, xq_, st_)) {
+            did_proj = true;
+            did_idx_proj = need_idx_q;
         } else {
             lin(B.wq_a, xn_, q_, n, xq_);
             lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
@@ -1706,8 +1798,17 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                                          opt_.max_context, idx_dim_, idx_heads_, pos + t0, c,
                                          1.0f / sqrtf((float) (idx_dim_ * idx_heads_)), st_);
             }
-            idx_select(score_, opt_.max_context, sel_ + (size_t) t0 * (size_t) idx_top_k_, idx_top_k_,
-                                idx_top_k_, 1, pos + t0, c, st_);
+            static const bool fast_sel = [] {
+                const char* v = std::getenv("STRATA_NEMO_FAST_SELECT");
+                return !(v && v[0] == '0');
+            }();
+            if (fast_sel) {
+                nemochonk::idx_select_fast(score_, opt_.max_context, sel_ + (size_t) t0 * (size_t) idx_top_k_,
+                                           idx_top_k_, idx_top_k_, pos + t0, c, st_);
+            } else {
+                idx_select(score_, opt_.max_context, sel_ + (size_t) t0 * (size_t) idx_top_k_, idx_top_k_, idx_top_k_,
+                           1, pos + t0, c, st_);
+            }
             t0 += c;
         }
     }
@@ -1759,6 +1860,103 @@ void Nemochonk::route(int il, const float* logits, int32_t, int* ids, float* w, 
     for (int k = 0; k < n_used_; ++k) {
         w[k] /= denom;
         if (w_scale_ != 0.0f) w[k] *= w_scale_;
+    }
+    apply_route_top(w);
+}
+
+void Nemochonk::apply_route_top(float* w) const {
+    if (opt_.route_top <= 0 || opt_.route_top >= n_used_) return;
+    float orig_sum = 0.f, kept_sum = 0.f;
+    for (int k = 0; k < n_used_; ++k) {
+        orig_sum += w[k];
+        if (k < opt_.route_top) kept_sum += w[k];
+        else w[k] = 0.f;
+    }
+    if (opt_.tail_renorm && kept_sum > kMinWeightSum && orig_sum > kMinWeightSum) {
+        const float sc = orig_sum / kept_sum;
+        for (int k = 0; k < opt_.route_top; ++k) w[k] *= sc;
+    }
+}
+
+void Nemochonk::prune_decode_cold_routes(const Layer& L, int il, int n, int32_t* ids, float* w) {
+    if ((opt_.skip_weight <= 0.f && opt_.tail_skip <= 0) || all_cached() || block_pass_ || il >= n_layer_) return;
+    float orig_sum[kDecFastMax] = {};
+    int kept_cnt[kDecFastMax] = {};
+    for (int t = 0; t < n; ++t) {
+        float s = 0.f;
+        int kc = 0;
+        for (int k = 0; k < n_used_; ++k) {
+            const float wt = w[(size_t) t * (size_t) n_used_ + (size_t) k];
+            if (wt > 0.f) {
+                s += wt;
+                ++kc;
+            }
+        }
+        orig_sum[t] = s;
+        kept_cnt[t] = kc;
+    }
+    uint8_t seen[1024];
+    std::vector<uint8_t> seen_heap;
+    uint8_t* sp = seen;
+    if (n_expert_ <= 1024) std::memset(seen, 0, (size_t) n_expert_);
+    else {
+        seen_heap.assign((size_t) n_expert_, 0);
+        sp = seen_heap.data();
+    }
+    bool any_dropped[kDecFastMax] = {};
+    for (int t = 0; t < n; ++t) {
+        for (int k = 0; k < n_used_; ++k) {
+            const int e = ids[(size_t) t * (size_t) n_used_ + (size_t) k];
+            const float wt = w[(size_t) t * (size_t) n_used_ + (size_t) k];
+            if (e < 0 || e >= n_expert_ || wt <= 0.f || L.slot[(size_t) e] || sp[e]) continue;
+            sp[e] = 1;
+            bool drop = true;
+            for (int t2 = 0; t2 < n && drop; ++t2) {
+                for (int k2 = 0; k2 < n_used_; ++k2) {
+                    if (ids[(size_t) t2 * (size_t) n_used_ + (size_t) k2] != e) continue;
+                    const float wt2 = w[(size_t) t2 * (size_t) n_used_ + (size_t) k2];
+                    if (wt2 <= 0.f) continue;
+                    if (kept_cnt[t2] <= 1) {
+                        drop = false;
+                        break;
+                    }
+                    if (opt_.skip_weight > 0.f) {
+                        const float rel = orig_sum[t2] > kMinWeightSum ? (wt2 / orig_sum[t2]) : 1.f;
+                        if (rel >= opt_.skip_weight) {
+                            drop = false;
+                            break;
+                        }
+                    } else if (k2 < opt_.tail_skip) {
+                        drop = false;
+                        break;
+                    }
+                }
+            }
+            if (drop) {
+                for (int t2 = 0; t2 < n; ++t2) {
+                    for (int k2 = 0; k2 < n_used_; ++k2) {
+                        if (ids[(size_t) t2 * (size_t) n_used_ + (size_t) k2] == e &&
+                            w[(size_t) t2 * (size_t) n_used_ + (size_t) k2] > 0.f) {
+                            w[(size_t) t2 * (size_t) n_used_ + (size_t) k2] = 0.f;
+                            --kept_cnt[t2];
+                            any_dropped[t2] = true;
+                            ++stats_.tail_experts;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (opt_.tail_renorm) {
+        for (int t = 0; t < n; ++t) {
+            if (!any_dropped[t] || orig_sum[t] <= kMinWeightSum) continue;
+            float ks = 0.f;
+            for (int k = 0; k < n_used_; ++k) ks += w[(size_t) t * (size_t) n_used_ + (size_t) k];
+            if (ks > kMinWeightSum) {
+                const float sc = orig_sum[t] / ks;
+                for (int k = 0; k < n_used_; ++k) w[(size_t) t * (size_t) n_used_ + (size_t) k] *= sc;
+            }
+        }
     }
 }
 
@@ -1812,6 +2010,7 @@ void Nemochonk::route_sigmoid_cached(const Layer& L, int il, const float* logits
         w[k] /= denom;
         if (w_scale_ != 0.0f) w[k] *= w_scale_;
     }
+    apply_route_top(w);
 }
 
 void Nemochonk::route_sigmoid_consensus(const Layer& L, int il, const float* logits_base, int m, int* ids_out,
@@ -1880,6 +2079,7 @@ void Nemochonk::route_sigmoid_consensus(const Layer& L, int il, const float* log
             w[k] /= denom;
             if (w_scale_ != 0.0f) w[k] *= w_scale_;
         }
+        apply_route_top(w);
     }
 }
 
@@ -2049,6 +2249,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                  opt_.cache_bias_from_rank);
         else
             route(il, h_dec_log_, tok_ ? tok_[0] : -1, dec_ids_.data(), dec_w_.data(), dec_tmp_.data());
+        prune_decode_cold_routes(L, il, 1, dec_ids_.data(), dec_w_.data());
         if (pmode) nemo_prof_add(13, nemo_now_ms() - r0);
         int32_t cid[64];
         float cw[64];
@@ -2143,6 +2344,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
         if (nc_res > 0) {
             kernels::MmvqSlots up{}, down{};
+            up.lanes = true;
+            down.lanes = true;
             for (int j = 0; j < nc_res; ++j) {
                 up.w[j] = L.slot[(size_t) cid[j]];
                 up.x[j] = xq_lat_;
@@ -2219,6 +2422,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             ck(cudaEventRecord((cudaEvent_t) ev_copy_done_, cst), "dec steal copy done");
             ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_copy_done_, 0), "dec steal wait copy");
             kernels::MmvqSlots up{}, down{};
+            up.lanes = true;
+            down.lanes = true;
             for (int j = 0; j < ns; ++j) {
                 up.w[j] = (const uint8_t*) dec_stage_ + (size_t) j * gqa_slot_stride_;
                 up.x[j] = xq_lat_;
@@ -2337,6 +2542,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                       dec_tmp_.data());
             }
         }
+        prune_decode_cold_routes(L, il, n, dec_ids_.data(), dec_w_.data());
         if (pmode) nemo_prof_add(13, nemo_now_ms() - r0);
 
         dec_cpu_.clear();
@@ -2503,21 +2709,166 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 h_pos_idx[p] = i;
                 h_pos_w[p] = dec_grouped_[(size_t) i].w;
             }
+            const size_t q8l = kernels::native_q8_1_bytes(latent_);
+            const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
+            static const bool mxfp4_grp_on = [] {
+                const char* v = std::getenv("STRATA_NEMO_MXFP4_GROUPS");
+                return !(v && v[0] == '0');
+            }();
+            const bool use_mxfp4_grp = mxfp4_grp_on && L.gu_type == 39u && L.d_type == 39u && (latent_ % 32) == 0 &&
+                                       (n_ff_expert_ % 32) == 0;
+            static const bool iq_ids_on = [] {
+                const char* v = std::getenv("STRATA_NEMO_IQ_IDS");
+                return !(v && v[0] == '0');
+            }();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+            const auto is_iq_grp_type = [](uint32_t t) {
+                return t == 16u || t == 17u || t == 18u || t == 19u || t == 21u || t == 22u || t == 29u || t == 40u;
+            };
+            const bool use_iq_ids = !use_mxfp4_grp && iq_ids_on && dec_iq_grp_ != nullptr &&
+                                    L.gu_type == L.d_type && is_iq_grp_type(L.gu_type) &&
+                                    kernels::native_mmvq_ids_supported((int) L.gu_type);
+#else
+            (void) iq_ids_on;
+            const bool use_iq_ids = false;
+#endif
+            int ng_res = 0, ng_steal = 0;
+            if (use_mxfp4_grp) {
+                auto* h_gu = reinterpret_cast<nemochonk::Mxfp4Group*>(dec_meta_h_ + dec_off_grp_up_);
+                auto* h_gd = reinterpret_cast<nemochonk::Mxfp4Group*>(dec_meta_h_ + dec_off_grp_down_);
+                auto fill_groups = [&](int base_off, int n_single, const std::vector<DecGroup>& groups, int g0,
+                                       auto&& weight_ptr) -> int {
+                    int g = g0;
+                    for (int j = 0; j < n_single; ++j) {
+                        const DecRoute& rt = dec_grouped_[(size_t) (base_off + j)];
+                        const uint8_t* wp = static_cast<const uint8_t*>(weight_ptr(rt.e));
+                        h_gu[g] = {wp, (const uint8_t*) xq_lat_ + (size_t) rt.tok * q8l,
+                                   dec_hid_ + (size_t) (base_off + j) * (size_t) n_ff_expert_, 1, 0};
+                        h_gd[g] = {wp + L.gu2(), (const uint8_t*) dec_hid_q8_ + (size_t) (base_off + j) * q8h,
+                                   dec_out_ + (size_t) (base_off + j) * (size_t) latent_, 1, 0};
+                        ++g;
+                    }
+                    for (const DecGroup& gr : groups) {
+                        const uint8_t* wp = static_cast<const uint8_t*>(weight_ptr(gr.e));
+                        h_gu[g] = {wp, (const uint8_t*) dec_xq_pack_ + (size_t) gr.gather_off * q8l,
+                                   dec_hid_ + (size_t) gr.start * (size_t) n_ff_expert_, gr.count, 0};
+                        h_gd[g] = {wp + L.gu2(), (const uint8_t*) dec_hid_q8_ + (size_t) gr.start * q8h,
+                                   dec_out_ + (size_t) gr.start * (size_t) latent_, gr.count, 0};
+                        ++g;
+                    }
+                    return g - g0;
+                };
+                if (nc_res > 0)
+                    ng_res = fill_groups(0, n_res_single, dec_groups_, 0,
+                                         [&](int e) -> const void* { return L.slot[(size_t) e]; });
+                if (nc_steal > 0)
+                    ng_steal = fill_groups(nc_res, n_steal_single, dec_steal_groups_, ng_res, [&](int e) -> const void* {
+                        return (const uint8_t*) dec_stage_ + (size_t) dec_steal_slot_[(size_t) e] * gqa_slot_stride_;
+                    });
+            } else if (use_iq_ids) {
+                gather_total = nc;
+                for (int i = 0; i < nc; ++i) h_gather[i] = dec_grouped_[(size_t) i].tok;
+                auto* h_tbl = reinterpret_cast<const void**>(dec_meta_h_ + dec_off_iq_tbl_);
+                auto* h_ids = reinterpret_cast<int32_t*>(dec_meta_h_ + dec_off_iq_ids_);
+                auto fill_iq = [&](int base_off, int part_nc, int g0, auto&& weight_ptr) -> int {
+                    int g = 0;
+                    dec_exp_cur_.assign((size_t) n_expert_, -1);
+                    for (int j = 0; j < part_nc; ++j) {
+                        const int e = dec_grouped_[(size_t) (base_off + j)].e;
+                        int lid = dec_exp_cur_[(size_t) e];
+                        if (lid < 0) {
+                            lid = g++;
+                            dec_exp_cur_[(size_t) e] = lid;
+                            h_tbl[g0 + lid] = weight_ptr(e);
+                        }
+                        h_ids[base_off + j] = lid;
+                    }
+                    return g;
+                };
+                if (nc_res > 0)
+                    ng_res = fill_iq(0, nc_res, 0, [&](int e) -> const void* { return L.slot[(size_t) e]; });
+                if (nc_steal > 0)
+                    ng_steal = fill_iq(nc_res, nc_steal, ng_res, [&](int e) -> const void* {
+                        return (const uint8_t*) dec_stage_ + (size_t) dec_steal_slot_[(size_t) e] * gqa_slot_stride_;
+                    });
+            }
             ck(cudaMemcpyAsync(dec_meta_, dec_meta_h_, dec_meta_bytes_, cudaMemcpyHostToDevice, cs(st_)),
                "decode moe meta");
 
             const int32_t* d_gather = (const int32_t*) (dec_meta_ + dec_off_gather_);
-            const size_t q8l = kernels::native_q8_1_bytes(latent_);
-            const size_t q8h = kernels::native_q8_1_bytes(n_ff_expert_);
+            const auto* d_gu = reinterpret_cast<const nemochonk::Mxfp4Group*>(dec_meta_ + dec_off_grp_up_);
+            const auto* d_gd = reinterpret_cast<const nemochonk::Mxfp4Group*>(dec_meta_ + dec_off_grp_down_);
+            const auto* d_iq_tbl = reinterpret_cast<const void* const*>(dec_meta_ + dec_off_iq_tbl_);
+            const auto* d_iq_ids = reinterpret_cast<const int32_t*>(dec_meta_ + dec_off_iq_ids_);
 
             if (gather_total > 0)
                 nemochonk::gather_q8_1_rows(xq_lat_, d_gather, gather_total, latent_ / 32, dec_xq_pack_, st_);
 
             auto run_partition = [&](int base_off, int part_nc, int n_single, const std::vector<DecGroup>& groups,
-                                     auto&& weight_ptr) {
+                                     int g0, int ng, auto&& weight_ptr) {
+                if (use_mxfp4_grp && ng > 0) {
+                    nemochonk::mxfp4_mmvq_groups(d_gu + g0, ng, latent_, n_ff_expert_, st_);
+                    nemochonk::sqrelu_q8_1(dec_hid_ + (size_t) base_off * (size_t) n_ff_expert_,
+                                           (uint8_t*) dec_hid_q8_ + (size_t) base_off * q8h, part_nc * n_ff_expert_,
+                                           16.0f, st_);
+                    nemochonk::mxfp4_mmvq_groups(d_gd + g0, ng, n_ff_expert_, latent_, st_);
+                    return;
+                }
+                if (use_iq_ids && part_nc > 0) {
+                    for (int c0 = 0; c0 < part_nc; c0 += 64) {
+                        const int cnt = std::min(64, part_nc - c0);
+                        const int off = base_off + c0;
+                        if (cnt == 1) {
+                            const DecRoute& rt = dec_grouped_[(size_t) off];
+                            const uint8_t* wp = static_cast<const uint8_t*>(weight_ptr(rt.e));
+                            kernels::native_mmvq((int) L.gu_type, wp, (const uint8_t*) dec_xq_pack_ + (size_t) off * q8l,
+                                                 dec_hid_ + (size_t) off * (size_t) n_ff_expert_, latent_, n_ff_expert_,
+                                                 1, st_);
+                            nemochonk::sqrelu_q8_1(dec_hid_ + (size_t) off * (size_t) n_ff_expert_,
+                                                   (uint8_t*) dec_hid_q8_ + (size_t) off * q8h, n_ff_expert_, 16.0f,
+                                                   st_);
+                            kernels::native_mmvq((int) L.d_type, wp + L.gu2(),
+                                                 (const uint8_t*) dec_hid_q8_ + (size_t) off * q8h,
+                                                 dec_out_ + (size_t) off * (size_t) latent_, n_ff_expert_, latent_, 1,
+                                                 st_);
+                        } else {
+                            kernels::MmvqIds up{};
+                            up.table = d_iq_tbl + g0;
+                            up.ids = d_iq_ids + off;
+                            up.offset = 0;
+                            up.x = (const uint8_t*) dec_xq_pack_ + (size_t) off * q8l;
+                            up.x_stride = q8l;
+                            up.x_every = 1;
+                            up.y = dec_hid_ + (size_t) off * (size_t) n_ff_expert_;
+                            up.y_stride = (size_t) n_ff_expert_;
+                            up.lanes = true;
+                            up.group_buf = dec_iq_grp_;
+                            up.group_ready = false;
+                            kernels::native_mmvq_ids((int) L.gu_type, up, cnt, latent_, n_ff_expert_, st_);
+                            nemochonk::sqrelu_q8_1(dec_hid_ + (size_t) off * (size_t) n_ff_expert_,
+                                                   (uint8_t*) dec_hid_q8_ + (size_t) off * q8h, cnt * n_ff_expert_,
+                                                   16.0f, st_);
+                            kernels::MmvqIds dn{};
+                            dn.table = d_iq_tbl + g0;
+                            dn.ids = d_iq_ids + off;
+                            dn.offset = L.gu2();
+                            dn.x = (const uint8_t*) dec_hid_q8_ + (size_t) off * q8h;
+                            dn.x_stride = q8h;
+                            dn.x_every = 1;
+                            dn.y = dec_out_ + (size_t) off * (size_t) latent_;
+                            dn.y_stride = (size_t) latent_;
+                            dn.lanes = true;
+                            dn.group_buf = dec_iq_grp_;
+                            dn.group_ready = true;
+                            kernels::native_mmvq_ids((int) L.d_type, dn, cnt, n_ff_expert_, latent_, st_);
+                        }
+                    }
+                    return;
+                }
                 for (int s0 = 0; s0 < n_single; s0 += kernels::kMmvqSlotsMax) {
                     const int cnt = std::min(kernels::kMmvqSlotsMax, n_single - s0);
                     kernels::MmvqSlots up{};
+                    up.lanes = true;
                     for (int j = 0; j < cnt; ++j) {
                         const DecRoute& rt = dec_grouped_[(size_t) (base_off + s0 + j)];
                         up.w[j] = weight_ptr(rt.e);
@@ -2543,6 +2894,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 for (int s0 = 0; s0 < n_single; s0 += kernels::kMmvqSlotsMax) {
                     const int cnt = std::min(kernels::kMmvqSlotsMax, n_single - s0);
                     kernels::MmvqSlots down{};
+                    down.lanes = true;
                     for (int j = 0; j < cnt; ++j) {
                         const DecRoute& rt = dec_grouped_[(size_t) (base_off + s0 + j)];
                         down.w[j] = (const uint8_t*) weight_ptr(rt.e) + L.gu2();
@@ -2565,7 +2917,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             };
             // Launch resident GPU experts FIRST so the GPU runs while workers_ stage stolen cold experts in parallel.
             if (nc_res > 0)
-                run_partition(0, nc_res, n_res_single, dec_groups_,
+                run_partition(0, nc_res, n_res_single, dec_groups_, 0, ng_res,
                               [&](int e) -> const void* { return L.slot[(size_t) e]; });
             // Drain any previous layer's deferred CPU experts AFTER launching resident GPU experts and BEFORE touching workers_.
             if (nemo_def_.active) drain_nemo_defer(true, n);
@@ -2619,9 +2971,11 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 if (need_ring) ck(cudaEventRecord((cudaEvent_t) ev_stage_ring_[0], cst), "dec steal ring ev");
                 ck(cudaEventRecord((cudaEvent_t) ev_copy_done_, cst), "dec steal copy done");
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_copy_done_, 0), "dec steal wait copy");
-                run_partition(nc_res, nc_steal, n_steal_single, dec_steal_groups_, [&](int e) -> const void* {
-                    return (const uint8_t*) dec_stage_ + (size_t) dec_steal_slot_[(size_t) e] * gqa_slot_stride_;
-                });
+                run_partition(nc_res, nc_steal, n_steal_single, dec_steal_groups_, ng_res, ng_steal,
+                              [&](int e) -> const void* {
+                                  return (const uint8_t*) dec_stage_ +
+                                         (size_t) dec_steal_slot_[(size_t) e] * gqa_slot_stride_;
+                              });
                 if (ev_stage_free_) ck(cudaEventRecord((cudaEvent_t) ev_stage_free_, cs(st_)), "dec steal stage free");
             }
         } else if (nemo_def_.active) {
@@ -2722,21 +3076,51 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     std::vector<float> ws((size_t) n * (size_t) n_used_);
     const bool pf_bias = opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && il < n_layer_ &&
                          (opt_.prefill_cache_bias_max == 0 || n <= opt_.prefill_cache_bias_max);
+    const float pf_skip_w = (opt_.prefill_skip_weight >= 0.f) ? opt_.prefill_skip_weight
+                                                              : (pf_bias ? opt_.skip_weight : 0.f);
+    const bool do_pf_skip = pf_skip_w > 0.f && !all_cached() && !block_pass_ && il < n_layer_;
+    std::atomic<int64_t> pf_skipped{0};
     const auto route_one = [&](int t) {
         static thread_local std::vector<float> tmp;
         if (tmp.size() < 2 * ne) tmp.resize(2 * ne);
+        int32_t* tid = ids.data() + (size_t) t * n_used_;
+        float* tw = ws.data() + (size_t) t * n_used_;
         if (pf_bias)
-            route_sigmoid_cached(L, il, hlog_ptr + (size_t) t * ne, ids.data() + (size_t) t * n_used_,
-                                 ws.data() + (size_t) t * n_used_, tmp.data(), opt_.prefill_cache_bias,
+            route_sigmoid_cached(L, il, hlog_ptr + (size_t) t * ne, tid, tw, tmp.data(), opt_.prefill_cache_bias,
                                  opt_.cache_bias_from_rank);
         else
-            route(il, hlog_ptr + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, ids.data() + (size_t) t * n_used_,
-                  ws.data() + (size_t) t * n_used_, tmp.data());
+            route(il, hlog_ptr + (size_t) t * ne, tok_ ? tok_[(size_t) t] : -1, tid, tw, tmp.data());
+        if (do_pf_skip) {
+            float orig_s = 0.f;
+            for (int k = 0; k < n_used_; ++k) orig_s += tw[k];
+            if (orig_s > kMinWeightSum) {
+                int64_t dropped = 0;
+                for (int k = 2; k < n_used_; ++k) {
+                    const int e = tid[k];
+                    if (e >= 0 && e < n_expert_ && !L.slot[(size_t) e] && tw[k] > 0.f && (tw[k] / orig_s) < pf_skip_w) {
+                        tw[k] = 0.f;
+                        ++dropped;
+                    }
+                }
+                if (dropped > 0) {
+                    pf_skipped.fetch_add(dropped, std::memory_order_relaxed);
+                    if (opt_.tail_renorm) {
+                        float kept_s = 0.f;
+                        for (int k = 0; k < n_used_; ++k) kept_s += tw[k];
+                        if (kept_s > kMinWeightSum) {
+                            const float sc = orig_s / kept_s;
+                            for (int k = 0; k < n_used_; ++k) tw[k] *= sc;
+                        }
+                    }
+                }
+            }
+        }
     };
     if (workers_ && n >= 64)
         workers_->run(n, route_one);
     else
         for (int t = 0; t < n; ++t) route_one(t);
+    if (do_pf_skip) stats_.tail_experts += pf_skipped.load(std::memory_order_relaxed);
     if (pmode) {
         nemo_prof_add(13, nemo_now_ms() - rt0);
         nemo_prof_add(27, nemo_now_ms() - rh0);
@@ -2837,10 +3221,11 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     sc.push_back({u - stream_min_uses_, u, e, -1});
                 }
             }
-            std::sort(sc.begin(), sc.end(), [](const StreamCand& a, const StreamCand& b) {
+            const bool multi_wave = sc.size() > gqa_stage_slots_;
+            std::sort(sc.begin(), sc.end(), [multi_wave](const StreamCand& a, const StreamCand& b) {
                 if ((a.slot >= 0) != (b.slot >= 0)) return a.slot >= 0;   // keep existing stage hits in wave 0
-                if (a.benefit != b.benefit) return a.benefit > b.benefit;
-                return a.e < b.e;
+                if (!multi_wave && a.benefit != b.benefit) return a.benefit > b.benefit;
+                return a.e < b.e;   // multi-wave streams all misses: keep sequential GGUF file order across waves
             });
             const size_t n_sc = sc.size();
             const size_t n_waves = (n_sc + gqa_stage_slots_ - 1) / gqa_stage_slots_;
@@ -3131,13 +3516,15 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const size_t dep_cap = std::clamp<size_t>((size_t) std::llround((double) fair_cap * weight), 16u,
                                                       std::max<size_t>(16u, pool_sizes_[dep_cls].n / 8u));
             want_dep.assign((size_t) n_expert_, 0);
-            size_t marked = 0;
-            for (const StreamCand& c : sc) {
-                if (marked >= dep_cap) break;
-                if (c.uses < 2) continue;
-                want_dep[(size_t) c.e] = 1;
-                ++marked;
-            }
+            std::vector<std::pair<int, int>> dep_rank;
+            dep_rank.reserve(sc.size());
+            for (const StreamCand& c : sc)
+                if (c.uses >= 2) dep_rank.emplace_back(c.uses, c.e);
+            std::sort(dep_rank.begin(), dep_rank.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            const size_t marked = std::min(dep_cap, dep_rank.size());
+            for (size_t i = 0; i < marked; ++i) want_dep[(size_t) dep_rank[i].second] = 1;
             ++pool_now_;
         }
         int turn = 0;

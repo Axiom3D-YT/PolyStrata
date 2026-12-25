@@ -65,6 +65,8 @@ protected:
     void on_draft_picked(int i) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     bool custom_moe_in_head() const override { return true; }
+    Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
+    Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
 
 private:
     enum class Mixer { kNone = 0, kGdp, kAttn };
@@ -118,6 +120,8 @@ private:
                               float bias, int k0) const;
     void route_sigmoid_consensus(const Layer& L, int il, const float* logits_base, int m, int* ids_out,
                                  float* w_out) const;
+    void apply_route_top(float* w) const;
+    void prune_decode_cold_routes(const Layer& L, int il, int n, int32_t* ids, float* w);
     const uint8_t* warm_pin_has(int il, int e) const noexcept {
         if (warm_pin_.empty()) return nullptr;
         const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
@@ -186,6 +190,9 @@ private:
     size_t rec_n_calc_ = 0;
     int n_gdp_ = 0, n_attn_ = 0;
     int score_rows_ = 1;
+    uint32_t dense_type_ = 0;
+    bool dense_requant_head_ = false;
+    int prev_b6_rows_ = -1;
 
     // device scratch
     float* hc_cur_ = nullptr;
@@ -204,9 +211,10 @@ private:
     // Decode's batched cached experts and CPU output staging (n == 1..kDecFastMax).
     static constexpr int kDecFastMax = 16;
     float *dec_hid_ = nullptr, *dec_out_ = nullptr, *lat_cpu_dev_ = nullptr;
-    void *dec_hid_q8_ = nullptr, *dec_xq_pack_ = nullptr;
+    void *dec_hid_q8_ = nullptr, *dec_xq_pack_ = nullptr, *dec_iq_grp_ = nullptr;
     uint8_t *dec_meta_ = nullptr, *dec_meta_h_ = nullptr;
-    size_t dec_meta_bytes_ = 0, dec_off_gather_ = 0, dec_off_tok_off_ = 0, dec_off_pos_idx_ = 0, dec_off_pos_w_ = 0;
+    size_t dec_meta_bytes_ = 0, dec_off_gather_ = 0, dec_off_tok_off_ = 0, dec_off_pos_idx_ = 0, dec_off_pos_w_ = 0,
+           dec_off_grp_up_ = 0, dec_off_grp_down_ = 0, dec_off_iq_tbl_ = 0, dec_off_iq_ids_ = 0;
     void* moe_ev_ = nullptr;
     float *h_dec_log_ = nullptr, *h_dec_lat_ = nullptr, *h_dec_cpu_ = nullptr;   // pinned (hmalloc)
     std::vector<int32_t> dec_ids_;
