@@ -967,7 +967,9 @@ void Nemochonk::assign_scratch() {
             idx_w_ = fb(n * (size_t) idx_heads_);
             sel_ = (int32_t*) fb(n * (size_t) idx_top_k_);
             score_rows_ = (int) std::max<size_t>(1, std::min<size_t>(n, 16));
-            score_ = fb((size_t) score_rows_ * (size_t) opt_.max_context);
+            basin_score_floats_ = (size_t) score_rows_ * (size_t) opt_.max_context;
+            score_ = fb(basin_score_floats_);
+            awork_ = (n >= (size_t) kStageRows) ? fb(n * hd) : nullptr;
         }
     }
     if (n_moe_ > 0) {
@@ -1627,32 +1629,65 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         t0 = t1;
     };
     const int kv_dim = n_kv_attn_ * head_dim_;
-    const DecodeMat attn_proj[5] = {
-        {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
-    };
-    const bool attn_batched = n == 1 && decode_q8_many(n_embd_, attn_proj, 5, xq_, st_);
-    if (!attn_batched) {
-        lin(B.wq_a, xn_, q_, n, xq_);
-        lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+    const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, n);
+    const bool need_idx_q = dense < n;
+    bool did_proj = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool q8p_qkvk = B.wq_a.type == prefill_q8::kTypeQ8Planes && B.wk_a.type == prefill_q8::kTypeQ8Planes &&
+                          B.wv_a.type == prefill_q8::kTypeQ8Planes && B.idx_k.type == prefill_q8::kTypeQ8Planes;
+    if (q8p_qkvk && n >= 32 && dense_tc_ && !recording_) {
+        const void* ws[4] = {B.wq_a.p, B.wk_a.p, B.wv_a.p, B.idx_k.p};
+        const float sc[4] = {B.wq_a.scale, B.wk_a.scale, B.wv_a.scale, B.idx_k.scale};
+        const int no[4] = {B.wq_a.n_out, B.wk_a.n_out, B.wv_a.n_out, B.idx_k.n_out};
+        float* ys[4] = {q_, k_, v_, h_};
+        did_proj = dense_tc_->mul_q8_planes_multi(ws, sc, no, ys, 4, n_embd_, xn_, n, st_);
+    } else if (q8p_qkvk && n <= kDecFastMax && xq_) {
+        const prefill_q8::DecodeMat dm[4] = {
+            {B.wq_a.p, q_, B.wq_a.n_out, B.wq_a.scale},
+            {B.wk_a.p, k_, B.wk_a.n_out, B.wk_a.scale},
+            {B.wv_a.p, v_, B.wv_a.n_out, B.wv_a.scale},
+            {B.idx_k.p, h_, B.idx_k.n_out, B.idx_k.scale},
+        };
+        prefill_q8::mmvq_multi(dm, 4, xq_, n_embd_, n, st_);
+        did_proj = true;
+    }
+#endif
+    bool did_idx_proj = false;
+    if (!did_proj) {
+        const DecodeMat attn_proj[5] = {
+            {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
+        };
+        const int n_mats = need_idx_q ? 5 : 4;
+        if (n == 1 && decode_q8_many(n_embd_, attn_proj, n_mats, xq_, st_)) {
+            did_proj = true;
+            did_idx_proj = need_idx_q;
+        } else {
+            lin(B.wq_a, xn_, q_, n, xq_);
+            lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
+            lin(B.idx_k, xn_, h_, n, xq_);
+        }
+    }
+    layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
+    if (n <= kDecFastMax) {
+        nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos, st_, n);
+    } else {
         store_f16(k_, B.k_cache, kv_dim, pos, n, st_);
         store_f16(v_, B.v_cache, kv_dim, pos, n, st_);
-
-        // Indexer keys (LayerNorm with bias) and queries.
-        lin(B.idx_k, xn_, h_, n, xq_);
-        layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, n);
-        lin(B.idx_proj, xn_, idx_w_, n, xq_);
-    } else {
-        layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, 1, idx_norm_eps_, st_);
-        nemochonk::store_f16_3_decode(k_, v_, idx_k_, B.k_cache, B.v_cache, B.idx_keys, kv_dim, idx_dim_, pos, st_);
-        layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
-        lin(B.idx_q_b, fo_, idx_q_, 1);
+    }
+    if (need_idx_q) {
+        if (!did_idx_proj) lin(B.idx_proj, xn_, idx_w_, n, xq_);
+        if (n <= kDecFastMax && !float_matrix(B.idx_q_b.type) && xq_hid_ != nullptr) {
+            nemochonk::layer_norm_q8_decode(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, xq_hid_, n_embd_,
+                                            idx_norm_eps_, st_, n);
+            lin(B.idx_q_b, fo_, idx_q_, n, xq_hid_);
+        } else {
+            layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, n, idx_norm_eps_, st_);
+            lin(B.idx_q_b, fo_, idx_q_, n);
+        }
     }
     mark(9);
 
-    const int dense = (int) std::clamp<int64_t>((int64_t) idx_top_k_ - pos, 0, n);
     if (dense < n) {
         for (int t0 = dense; t0 < n;) {
             const int c = std::min(score_rows_, n - t0);
@@ -1677,10 +1712,27 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         }
     }
     mark(10);
-    nemochonk::attend(q_, B.k_cache, B.v_cache, sel_, idx_top_k_, idx_top_k_, dense, pos, n, n_head_attn_, head_dim_,
-                      1.0f / sqrtf((float) head_dim_), att_, att_part_, st_);
+    const float scale = 1.0f / sqrtf((float) head_dim_);
+    const bool want_q8 = n <= kDecFastMax && !float_matrix(B.wo_a.type) && xq_hid_ != nullptr;
+    bool wrote_q8 = false;
+    if (dense >= kStageRows && blas_ != nullptr && awork_ != nullptr) {
+        const Kvq8 empty_q8{};
+        strata::poly::attend_batch(blas_, q_, B.k_cache, B.v_cache, pos, dense, score_, basin_score_floats_, awork_,
+                                   att_, head_dim_, n_head_attn_, n_kv_attn_, scale, st_, 0, 0, false, empty_q8,
+                                   empty_q8, nullptr, nullptr, 0, nullptr, nullptr);
+        if (dense < n) {
+            const size_t hq = (size_t) n_head_attn_ * (size_t) head_dim_;
+            nemochonk::attend(q_ + (size_t) dense * hq, B.k_cache, B.v_cache, sel_ + (size_t) dense * idx_top_k_,
+                              idx_top_k_, idx_top_k_, 0, pos + dense, n - dense, n_head_attn_, head_dim_, scale,
+                              att_ + (size_t) dense * hq, att_part_, st_, att_part_floats_);
+        }
+    } else {
+        wrote_q8 = nemochonk::attend(q_, B.k_cache, B.v_cache, sel_, idx_top_k_, idx_top_k_, dense, pos, n,
+                                     n_head_attn_, head_dim_, scale, att_, att_part_, st_, att_part_floats_,
+                                     want_q8 ? xq_hid_ : nullptr);
+    }
     mark(11);
-    lin(B.wo_a, att_, ao_, n);
+    lin(B.wo_a, att_, ao_, n, wrote_q8 ? xq_hid_ : nullptr);
     mark(12);
 }
 

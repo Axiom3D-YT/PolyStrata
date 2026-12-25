@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -799,16 +800,66 @@ __global__ void attend_split_combine_kernel(const float* __restrict__ pm, const 
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned nemo_smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void nemo_cp_async_16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(nemo_smem_addr(dst)), "l"(src));
+}
+__device__ __forceinline__ void nemo_cp_async_16_z(void* dst, const void* src, int src_size) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(nemo_smem_addr(dst)), "l"(src), "r"(src_size));
+}
+__device__ __forceinline__ void nemo_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void nemo_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+__device__ __forceinline__ void nemo_ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(a));
+}
+__device__ __forceinline__ void nemo_ldsm_x2(unsigned& r0, unsigned& r1, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ void nemo_ldsm_x2_trans(unsigned& r0, unsigned& r1, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
+}
+__device__ __forceinline__ void nemo_mma_f16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                             unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+static bool nemo_device_is_sm80() {
+#if !defined(__HIPCC__)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> sm_cache[64];
+    int major = sm_cache[dev].load(std::memory_order_relaxed);
+    if (major == 0) {
+        int attr = 0;
+        if (cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        major = attr > 0 ? attr : -1;
+        sm_cache[dev].store(major, std::memory_order_relaxed);
+    }
+    return major >= 8;
+#else
+    return false;
+#endif
+}
+
 // Shared-KV batched Split-K MQA attention for head_dim=256, n_head=16 (dense causal):
 // 16 warps (512 threads) = 1 warp per query head; all 16 heads and NT tokens (1 or 2) share one 16-key FP16 K/V
-// tile in 16 KiB shared memory (reads K/V once per split instead of 16 * rows times). Portable CUDA & HIP.
+// tile in shared memory (reads K/V once per split instead of 16 * rows times). Uses SM80+ cp.async double-buffering
+// on NVIDIA Ampere+ and portable synchronous uint4 loads on HIP / pre-SM80.
 template <int NT>
 __global__ void __launch_bounds__(512)
 attend_mqa_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
                         long long pos, int rows, float scale, int n_splits, int per_split,
                         float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
-    __shared__ uint4 sh_k[16][32];
-    __shared__ uint4 sh_v[16][32];
     const int s = (int) blockIdx.x;
     const int t_base = (int) blockIdx.y * NT;
     const int h = (int) (threadIdx.x >> 5);
@@ -838,6 +889,80 @@ attend_mqa_split_kernel(const float* __restrict__ q, const uint16_t* __restrict_
 
     const uint4* k4 = reinterpret_cast<const uint4*>(kc);
     const uint4* v4 = reinterpret_cast<const uint4*>(vc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 sh_k[2][16][32];
+    __shared__ uint4 sh_v[2][16][32];
+    int stage = 0;
+    if (first < last) {
+        const int cnt0 = min(16, last - first);
+        if (h < cnt0) {
+            const size_t row_off = (size_t) (first + h) * 32u + (size_t) lane;
+            nemo_cp_async_16(&sh_k[0][h][lane], k4 + row_off);
+            nemo_cp_async_16(&sh_v[0][h][lane], v4 + row_off);
+        }
+        nemo_cp_async_commit();
+    }
+    for (int k0 = first; k0 < last; k0 += 16) {
+        const int cnt = min(16, last - k0);
+        const int next_k0 = k0 + 16;
+        const int next_stage = stage ^ 1;
+        if (next_k0 < last) {
+            const int ncnt = min(16, last - next_k0);
+            if (h < ncnt) {
+                const size_t row_off = (size_t) (next_k0 + h) * 32u + (size_t) lane;
+                nemo_cp_async_16(&sh_k[next_stage][h][lane], k4 + row_off);
+                nemo_cp_async_16(&sh_v[next_stage][h][lane], v4 + row_off);
+            }
+            nemo_cp_async_commit();
+            nemo_cp_async_wait<1>();
+        } else {
+            nemo_cp_async_wait<0>();
+        }
+        __syncthreads();
+        for (int kk = 0; kk < cnt; ++kk) {
+            const long long key = (long long) (k0 + kk);
+            const uint4 ku = sh_k[stage][kk][lane];
+            const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+            float xv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(kh2[j]);
+                xv[2 * j] = f.x;
+                xv[2 * j + 1] = f.y;
+            }
+            const uint4 vu = sh_v[stage][kk][lane];
+            const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+            float vv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(vh2[j]);
+                vv[2 * j] = f.x;
+                vv[2 * j + 1] = f.y;
+            }
+#pragma unroll
+            for (int it = 0; it < NT; ++it) {
+                const int t = t_base + it;
+                if (t < rows && key <= pos + t) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) d += qv[it][j] * xv[j];
+                    d = warp_sum(d) * scale;
+                    const float mn = fmaxf(m[it], d);
+                    const float alpha = (m[it] == -INFINITY) ? 0.0f : __expf(m[it] - mn);
+                    const float p = __expf(d - mn);
+                    l[it] = l[it] * alpha + p;
+                    m[it] = mn;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[it][j] = acc[it][j] * alpha + p * vv[j];
+                }
+            }
+        }
+        __syncthreads();
+        stage = next_stage;
+    }
+#else
+    __shared__ uint4 sh_k[16][32];
+    __shared__ uint4 sh_v[16][32];
     for (int k0 = first; k0 < last; k0 += 16) {
         const int cnt = min(16, last - k0);
         if (h < cnt) {
@@ -886,6 +1011,7 @@ attend_mqa_split_kernel(const float* __restrict__ q, const uint16_t* __restrict_
         }
         __syncthreads();
     }
+#endif
 
 #pragma unroll
     for (int it = 0; it < NT; ++it) {
@@ -901,6 +1027,517 @@ attend_mqa_split_kernel(const float* __restrict__ q, const uint16_t* __restrict_
             *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[it][4], acc[it][5], acc[it][6], acc[it][7]);
         }
     }
+}
+
+// Shared-KV batched Split-K MQA attention for sparse top-K verify/decode (head_dim=256, n_head=16, rows=1..16):
+// all 16 query heads of token t share the same 1 KV head and sel[t] indices (16x VRAM bandwidth reduction + full SM
+// occupancy, with SM80+ cp.async double-buffering on NVIDIA Ampere+).
+__global__ void __launch_bounds__(512)
+attend_mqa_sparse_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
+                               const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel, int sel_stride,
+                               int top_k, long long pos, float scale, int n_splits, int per_split,
+                               float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+    const int s = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    const int h = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const long long at = pos + t;
+    const int32_t* srow = sel + (size_t) t * (size_t) sel_stride;
+    const int first = s * per_split;
+    const int last = min(first + per_split, top_k);
+
+    const float* qrow = q + ((size_t) t * 16u + (size_t) h) * 256u + (size_t) lane * 8u;
+    const float4 qa = *reinterpret_cast<const float4*>(qrow);
+    const float4 qb = *reinterpret_cast<const float4*>(qrow + 4);
+    float qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    float m = -INFINITY, l = 0.0f;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const uint4* k4 = reinterpret_cast<const uint4*>(kc);
+    const uint4* v4 = reinterpret_cast<const uint4*>(vc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 sh_k[2][16][32];
+    __shared__ uint4 sh_v[2][16][32];
+    __shared__ uint8_t sh_ok[2][16];
+    int stage = 0;
+    if (first < last) {
+        const int cnt0 = min(16, last - first);
+        const long long key0 = h < cnt0 ? (long long) srow[first + h] : -1LL;
+        const bool ok0 = key0 >= 0 && key0 <= at;
+        if (lane == 0) sh_ok[0][h] = ok0 ? 1 : 0;
+        if (ok0) {
+            const size_t row_off = (size_t) key0 * 32u + (size_t) lane;
+            nemo_cp_async_16(&sh_k[0][h][lane], k4 + row_off);
+            nemo_cp_async_16(&sh_v[0][h][lane], v4 + row_off);
+        }
+        nemo_cp_async_commit();
+    }
+    for (int k0 = first; k0 < last; k0 += 16) {
+        const int cnt = min(16, last - k0);
+        const int next_k0 = k0 + 16;
+        const int next_stage = stage ^ 1;
+        if (next_k0 < last) {
+            const int ncnt = min(16, last - next_k0);
+            const long long nkey = h < ncnt ? (long long) srow[next_k0 + h] : -1LL;
+            const bool nok = nkey >= 0 && nkey <= at;
+            if (lane == 0) sh_ok[next_stage][h] = nok ? 1 : 0;
+            if (nok) {
+                const size_t row_off = (size_t) nkey * 32u + (size_t) lane;
+                nemo_cp_async_16(&sh_k[next_stage][h][lane], k4 + row_off);
+                nemo_cp_async_16(&sh_v[next_stage][h][lane], v4 + row_off);
+            }
+            nemo_cp_async_commit();
+            nemo_cp_async_wait<1>();
+        } else {
+            nemo_cp_async_wait<0>();
+        }
+        __syncthreads();
+        for (int kk = 0; kk < cnt; ++kk) {
+            if (!sh_ok[stage][kk]) continue;
+            const uint4 ku = sh_k[stage][kk][lane];
+            const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+            float xv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(kh2[j]);
+                xv[2 * j] = f.x;
+                xv[2 * j + 1] = f.y;
+            }
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d += qv[j] * xv[j];
+            d = warp_sum(d) * scale;
+            const float mn = fmaxf(m, d);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - mn);
+            const float p = __expf(d - mn);
+            l = l * alpha + p;
+            m = mn;
+            const uint4 vu = sh_v[stage][kk][lane];
+            const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+            float vv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(vh2[j]);
+                vv[2 * j] = f.x;
+                vv[2 * j + 1] = f.y;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p * vv[j];
+        }
+        __syncthreads();
+        stage = next_stage;
+    }
+#else
+    __shared__ uint4 sh_k[16][32];
+    __shared__ uint4 sh_v[16][32];
+    __shared__ uint8_t sh_ok[16];
+    for (int k0 = first; k0 < last; k0 += 16) {
+        const int cnt = min(16, last - k0);
+        const long long key = h < cnt ? (long long) srow[k0 + h] : -1LL;
+        const bool ok = key >= 0 && key <= at;
+        if (lane == 0) sh_ok[h] = ok ? 1 : 0;
+        if (ok) {
+            const size_t row_off = (size_t) key * 32u + (size_t) lane;
+            sh_k[h][lane] = k4[row_off];
+            sh_v[h][lane] = v4[row_off];
+        }
+        __syncthreads();
+        for (int kk = 0; kk < cnt; ++kk) {
+            if (!sh_ok[kk]) continue;
+            const uint4 ku = sh_k[kk][lane];
+            const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+            float xv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(kh2[j]);
+                xv[2 * j] = f.x;
+                xv[2 * j + 1] = f.y;
+            }
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d += qv[j] * xv[j];
+            d = warp_sum(d) * scale;
+            const float mn = fmaxf(m, d);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - mn);
+            const float p = __expf(d - mn);
+            l = l * alpha + p;
+            m = mn;
+            const uint4 vu = sh_v[kk][lane];
+            const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+            float vv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(vh2[j]);
+                vv[2 * j] = f.x;
+                vv[2 * j + 1] = f.y;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p * vv[j];
+        }
+        __syncthreads();
+    }
+#endif
+
+    const int idx = (t * 16 + h) * n_splits + s;
+    if (lane == 0) {
+        pm[idx] = m;
+        pl[idx] = l;
+    }
+    float* dst = pacc + (size_t) idx * 256u + (size_t) lane * 8u;
+    *reinterpret_cast<float4*>(dst) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+}
+
+// Portable Shared-KV sparse MQA prefill kernel (head_dim=256, n_head=16, 1 block per token, 16 warps = 1 warp/head):
+// loads each selected K/V row ONCE into shared memory across all 16 query heads (16x VRAM bandwidth reduction vs
+// attend_kernel_sparse). Works on HIP, pre-SM80 CUDA, and as fallback when STRATA_NEMO_SPARSE_TC=0.
+__global__ void __launch_bounds__(512)
+attend_mqa_sparse_shared_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
+                                const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel, int sel_stride,
+                                int top_k, long long pos, float scale, float* __restrict__ out) {
+    __shared__ uint4 sh_k[16][32];
+    __shared__ uint4 sh_v[16][32];
+    __shared__ uint8_t sh_ok[16];
+    const int t = (int) blockIdx.x;
+    const int h = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const long long at = pos + t;
+    const int32_t* srow = sel + (size_t) t * (size_t) sel_stride;
+
+    const float* qrow = q + ((size_t) t * 16u + (size_t) h) * 256u + (size_t) lane * 8u;
+    const float4 qa = *reinterpret_cast<const float4*>(qrow);
+    const float4 qb = *reinterpret_cast<const float4*>(qrow + 4);
+    float qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    float m = -INFINITY, l = 0.0f;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const uint4* k4 = reinterpret_cast<const uint4*>(kc);
+    const uint4* v4 = reinterpret_cast<const uint4*>(vc);
+    for (int k0 = 0; k0 < top_k; k0 += 16) {
+        const int cnt = min(16, top_k - k0);
+        const long long key = h < cnt ? (long long) srow[k0 + h] : -1LL;
+        const bool ok = key >= 0 && key <= at;
+        if (lane == 0) sh_ok[h] = ok ? 1 : 0;
+        if (ok) {
+            const size_t row_off = (size_t) key * 32u + (size_t) lane;
+            sh_k[h][lane] = k4[row_off];
+            sh_v[h][lane] = v4[row_off];
+        }
+        __syncthreads();
+        for (int kk = 0; kk < cnt; ++kk) {
+            if (!sh_ok[kk]) continue;
+            const uint4 ku = sh_k[kk][lane];
+            const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+            float xv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(kh2[j]);
+                xv[2 * j] = f.x;
+                xv[2 * j + 1] = f.y;
+            }
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d += qv[j] * xv[j];
+            d = warp_sum(d) * scale;
+            const float mn = fmaxf(m, d);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - mn);
+            const float p = __expf(d - mn);
+            l = l * alpha + p;
+            m = mn;
+            const uint4 vu = sh_v[kk][lane];
+            const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+            float vv[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(vh2[j]);
+                vv[2 * j] = f.x;
+                vv[2 * j + 1] = f.y;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha + p * vv[j];
+        }
+        __syncthreads();
+    }
+    const float inv = l > 0.0f ? (1.0f / l) : 0.0f;
+    float* dst = out + ((size_t) t * 16u + (size_t) h) * 256u + (size_t) lane * 8u;
+    *reinterpret_cast<float4*>(dst) = make_float4(acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
+    *reinterpret_cast<float4*>(dst + 4) = make_float4(acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
+}
+
+// NVIDIA SM80+ Tensor Core Flash Sparse MQA prefill kernel (head_dim=256, n_head=16, 4 warps = 128 threads, 1 block
+// per token): shares each 16-key FP16 K/V tile across all 16 query heads using 2-stage cp.async double-buffering +
+// XOR-swizzled shared memory + mma.sync.aligned.m16n8k16 for both Q@K^T and P@V with online FP32 softmax.
+__global__ void __launch_bounds__(128)
+attend_mqa_sparse_tc_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc,
+                            const uint16_t* __restrict__ vc, const int32_t* __restrict__ sel, int sel_stride,
+                            int top_k, long long pos, float scale, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint4 sh_q[16][32];
+    __shared__ uint4 sh_k[2][16][32];
+    __shared__ uint4 sh_v[2][16][32];
+    __shared__ float sh_s0[16][16];
+    __shared__ float sh_s1[16][16];
+    __shared__ __half sh_p[16][16];
+    __shared__ uint8_t sh_ok[2][16];
+    __shared__ float sh_m[16];
+    __shared__ float sh_l[16];
+    __shared__ float sh_alpha[16];
+
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const long long at = pos + t;
+    const int32_t* srow = sel + (size_t) t * (size_t) sel_stride;
+
+    // Load Q[16][256] FP32 -> FP16 into XOR-swizzled shared memory.
+    const float* qt = q + (size_t) t * (16u * 256u);
+    for (int i = tid; i < 16 * 32; i += 128) {
+        const int r = i >> 5;
+        const int c8 = i & 31;
+        const float* qr = qt + (size_t) r * 256u + (size_t) c8 * 8u;
+        const float4 a = *reinterpret_cast<const float4*>(qr);
+        const float4 b = *reinterpret_cast<const float4*>(qr + 4);
+        uint4 pack;
+        __half2* ph = reinterpret_cast<__half2*>(&pack);
+        ph[0] = __floats2half2_rn(a.x, a.y);
+        ph[1] = __floats2half2_rn(a.z, a.w);
+        ph[2] = __floats2half2_rn(b.x, b.y);
+        ph[3] = __floats2half2_rn(b.z, b.w);
+        sh_q[r][c8 ^ (r & 7)] = pack;
+    }
+    if (tid < 16) {
+        sh_m[tid] = -1e30f;
+        sh_l[tid] = 0.0f;
+    }
+
+    float o_acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        o_acc[j][0] = 0.0f;
+        o_acc[j][1] = 0.0f;
+        o_acc[j][2] = 0.0f;
+        o_acc[j][3] = 0.0f;
+    }
+
+    const uint4* k4 = reinterpret_cast<const uint4*>(kc);
+    const uint4* v4 = reinterpret_cast<const uint4*>(vc);
+    auto issue_stage = [&](int stg, int k_start) {
+        const int cnt = min(16, top_k - k_start);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r = warp * 4 + u;
+            const long long key = (r < cnt) ? (long long) srow[k_start + r] : -1LL;
+            const bool ok = key >= 0 && key <= at;
+            if (lane == 0) sh_ok[stg][r] = ok ? 1 : 0;
+            const size_t row_off = ok ? ((size_t) key * 32u + (size_t) lane) : 0u;
+            const int swz = lane ^ (r & 7);
+            const int sz = ok ? 16 : 0;
+            nemo_cp_async_16_z(&sh_k[stg][r][swz], k4 + row_off, sz);
+            nemo_cp_async_16_z(&sh_v[stg][r][swz], v4 + row_off, sz);
+        }
+        nemo_cp_async_commit();
+    };
+
+    int stage = 0;
+    if (top_k > 0) issue_stage(0, 0);
+
+    const int k_half = warp >> 1;
+    const int n_half = warp & 1;
+    const int ar = lane & 15;
+    const int ac8_off = lane >> 4;
+    const int br = n_half * 8 + (lane & 7);
+    const int bc8_off = (lane >> 3) & 1;
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+    const int c_in_tile = (lane & 3) * 2;
+    const int sm_h = tid >> 3;
+    const int sm_g = tid & 7;
+
+    for (int k0 = 0; k0 < top_k; k0 += 16) {
+        const int next_k0 = k0 + 16;
+        const int next_stage = stage ^ 1;
+        if (next_k0 < top_k) {
+            issue_stage(next_stage, next_k0);
+            nemo_cp_async_wait<1>();
+        } else {
+            nemo_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        // 1) Q[16, 256] @ K[16, 256]^T using 4 warps (split-K=2 x split-N=2).
+        float s_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int c8_base = k_half * 16 + kk * 2;
+            unsigned a0, a1, a2, a3, b0, b1;
+            nemo_ldsm_x4(a0, a1, a2, a3, nemo_smem_addr(&sh_q[ar][(c8_base + ac8_off) ^ (ar & 7)]));
+            nemo_ldsm_x2(b0, b1, nemo_smem_addr(&sh_k[stage][br][(c8_base + bc8_off) ^ (br & 7)]));
+            nemo_mma_f16(s_acc, a0, a1, a2, a3, b0, b1);
+        }
+        float (*sh_s)[16] = (k_half == 0) ? sh_s0 : sh_s1;
+        const int sc0 = n_half * 8 + c_in_tile;
+        sh_s[r0][sc0] = s_acc[0];
+        sh_s[r0][sc0 + 1] = s_acc[1];
+        sh_s[r1][sc0] = s_acc[2];
+        sh_s[r1][sc0 + 1] = s_acc[3];
+        __syncthreads();
+
+        // 2) Online FP32 softmax across 16 heads x 16 keys (8 lanes/head inside one warp).
+        const int ka = sm_g;
+        const int kb = sm_g + 8;
+        const bool oka = sh_ok[stage][ka] != 0;
+        const bool okb = sh_ok[stage][kb] != 0;
+        const float sa = oka ? (sh_s0[sm_h][ka] + sh_s1[sm_h][ka]) * scale : -1e30f;
+        const float sb = okb ? (sh_s0[sm_h][kb] + sh_s1[sm_h][kb]) * scale : -1e30f;
+        float tmax = fmaxf(sa, sb);
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 4));
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+        const float m_old = sh_m[sm_h];
+        const float m_new = fmaxf(m_old, tmax);
+        const float alpha = (m_old <= -1e29f) ? 0.0f : (tmax <= -1e29f ? 1.0f : __expf(m_old - m_new));
+        const float pa = (oka && tmax > -1e29f) ? __expf(sa - m_new) : 0.0f;
+        const float pb = (okb && tmax > -1e29f) ? __expf(sb - m_new) : 0.0f;
+        float tsum = pa + pb;
+        tsum += __shfl_xor_sync(0xffffffffu, tsum, 4);
+        tsum += __shfl_xor_sync(0xffffffffu, tsum, 2);
+        tsum += __shfl_xor_sync(0xffffffffu, tsum, 1);
+        sh_p[sm_h][ka] = __float2half(pa);
+        sh_p[sm_h][kb] = __float2half(pb);
+        if (sm_g == 0) {
+            sh_alpha[sm_h] = alpha;
+            if (tmax > -1e29f) {
+                sh_m[sm_h] = m_new;
+                sh_l[sm_h] = sh_l[sm_h] * alpha + tsum;
+            }
+        }
+        __syncthreads();
+
+        // 3) Rescale O and accumulate P[16, 16] @ V[16, 256] (64 output cols per warp).
+        const float asc0 = sh_alpha[r0];
+        const float asc1 = sh_alpha[r1];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o_acc[j][0] *= asc0;
+            o_acc[j][1] *= asc0;
+            o_acc[j][2] *= asc1;
+            o_acc[j][3] *= asc1;
+        }
+        unsigned p0, p1, p2, p3;
+        nemo_ldsm_x4(p0, p1, p2, p3, nemo_smem_addr(&sh_p[ar][ac8_off * 8]));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c8 = warp * 8 + j;
+            unsigned v0, v1;
+            nemo_ldsm_x2_trans(v0, v1, nemo_smem_addr(&sh_v[stage][ar][c8 ^ (ar & 7)]));
+            nemo_mma_f16(o_acc[j], p0, p1, p2, p3, v0, v1);
+        }
+        __syncthreads();
+        stage = next_stage;
+    }
+
+    const float inv0 = sh_l[r0] > 0.0f ? (1.0f / sh_l[r0]) : 0.0f;
+    const float inv1 = sh_l[r1] > 0.0f ? (1.0f / sh_l[r1]) : 0.0f;
+    float* o0 = out + ((size_t) t * 16u + (size_t) r0) * 256u;
+    float* o1 = out + ((size_t) t * 16u + (size_t) r1) * 256u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = warp * 64 + j * 8 + c_in_tile;
+        o0[col] = o_acc[j][0] * inv0;
+        o0[col + 1] = o_acc[j][1] * inv0;
+        o1[col] = o_acc[j][2] * inv1;
+        o1[col + 1] = o_acc[j][3] * inv1;
+    }
+#else
+    (void) q; (void) kc; (void) vc; (void) sel; (void) sel_stride;
+    (void) top_k; (void) pos; (void) scale; (void) out;
+#endif
+}
+
+// NVIDIA SM80+ Tensor Core DSA 4-head indexer scorer (16 query rows = 4 tokens x 4 heads against 32 FP16 keys per
+// block via mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, reducing the 4 heads in-register via warp shuffles).
+__global__ void __launch_bounds__(128)
+idx_score4_tc_kernel(const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys,
+                     float* __restrict__ score, int score_stride, int rows, long long pos, float wscale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __half sh_q[16][128];
+    __shared__ __half sh_k[32][128];
+    __shared__ float sh_w[16];
+    const int p_base = (int) blockIdx.x * 32;
+    const int tok_base = (int) blockIdx.y * 4;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int max_end = (int) (pos + rows);
+    const int n_k = min(32, max_end - p_base);
+    if (n_k <= 0) return;
+
+    // Load up to 4 tokens x 4 heads = 16 rows of 128 floats -> FP16 into sh_q[16][128].
+    for (int i = tid; i < 16 * 128; i += 128) {
+        const int r = i >> 7;
+        const int c = i & 127;
+        const int tok = tok_base + (r >> 2);
+        sh_q[r][c] = tok < rows ? __float2half_rn(q[(size_t) (tok * 4 + (r & 3)) * 128u + (size_t) c]) : __float2half(0.0f);
+    }
+    if (tid < 16) {
+        const int tok = tok_base + (tid >> 2);
+        sh_w[tid] = tok < rows ? (w[(size_t) tok * 4u + (size_t) (tid & 3)] * wscale) : 0.0f;
+    }
+    // Load up to 32 keys of 128 FP16 (256 bytes/key = 16 uint4s/key) into sh_k[32][128].
+    const uint4* k4 = reinterpret_cast<const uint4*>(keys);
+    uint4* sk4 = reinterpret_cast<uint4*>(&sh_k[0][0]);
+    for (int i = tid; i < 32 * 16; i += 128) {
+        const int r = i >> 4;
+        const int c4 = i & 15;
+        if (r < n_k) nemo_cp_async_16(sk4 + i, k4 + (size_t) (p_base + r) * 16u + (size_t) c4);
+        else sk4[i] = make_uint4(0u, 0u, 0u, 0u);
+    }
+    nemo_cp_async_commit();
+    nemo_cp_async_wait<0>();
+    __syncthreads();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int k_row_base = warp * 8;
+#pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+        unsigned a[4], b[2];
+        nemo_ldsm_x4(a[0], a[1], a[2], a[3], nemo_smem_addr(&sh_q[lane & 15][k + ((lane >> 4) * 8)]));
+        nemo_ldsm_x2(b[0], b[1], nemo_smem_addr(&sh_k[k_row_base + (lane & 7)][k + (((lane >> 3) & 1) * 8)]));
+        nemo_mma_f16(acc, a[0], a[1], a[2], a[3], b[0], b[1]);
+    }
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+    const int col0 = (lane & 3) * 2;
+    const float w0 = sh_w[r0];
+    const float w1 = sh_w[r1];
+    float v0 = fmaxf(acc[0], 0.0f) * w0;
+    float v1 = fmaxf(acc[1], 0.0f) * w0;
+    float v2 = fmaxf(acc[2], 0.0f) * w1;
+    float v3 = fmaxf(acc[3], 0.0f) * w1;
+    v0 += __shfl_xor_sync(0xffffffffu, v0, 4); v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+    v1 += __shfl_xor_sync(0xffffffffu, v1, 4); v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+    v2 += __shfl_xor_sync(0xffffffffu, v2, 4); v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+    v3 += __shfl_xor_sync(0xffffffffu, v3, 4); v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+    if ((r0 & 3) == 0) {
+        const int tok0 = tok_base + (r0 >> 2);
+        const int tok1 = tok_base + (r1 >> 2);
+        const int p0 = p_base + k_row_base + col0;
+        const int p1 = p0 + 1;
+        if (tok0 < rows) {
+            const int lim0 = (int) (pos + tok0 + 1);
+            if (p0 < lim0) score[(size_t) tok0 * (size_t) score_stride + (size_t) p0] = v0;
+            if (p1 < lim0) score[(size_t) tok0 * (size_t) score_stride + (size_t) p1] = v1;
+        }
+        if (tok1 < rows) {
+            const int lim1 = (int) (pos + tok1 + 1);
+            if (p0 < lim1) score[(size_t) tok1 * (size_t) score_stride + (size_t) p0] = v2;
+            if (p1 < lim1) score[(size_t) tok1 * (size_t) score_stride + (size_t) p1] = v3;
+        }
+    }
+#else
+    (void) q; (void) w; (void) keys; (void) score; (void) score_stride; (void) rows; (void) pos; (void) wscale;
+#endif
 }
 
 constexpr int kIdxTile = 32;
@@ -1396,10 +2033,12 @@ __global__ void store_f16_3_kernel(const float* __restrict__ k, const float* __r
                                    uint16_t* __restrict__ vc, uint16_t* __restrict__ ic, int kv_dim, int idx_dim,
                                    long long pos) {
     const int i = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
     const int n0 = kv_dim, n1 = 2 * kv_dim, n2 = 2 * kv_dim + idx_dim;
-    if (i < n0) kc[(size_t) pos * kv_dim + i] = __half_as_ushort(__float2half(k[i]));
-    else if (i < n1) vc[(size_t) pos * kv_dim + (i - n0)] = __half_as_ushort(__float2half(v[i - n0]));
-    else if (i < n2) ic[(size_t) pos * idx_dim + (i - n1)] = __half_as_ushort(__float2half(ik[i - n1]));
+    const long long dst_pos = pos + t;
+    if (i < n0) kc[(size_t) dst_pos * kv_dim + i] = __half_as_ushort(__float2half(k[(size_t) t * kv_dim + i]));
+    else if (i < n1) vc[(size_t) dst_pos * kv_dim + (i - n0)] = __half_as_ushort(__float2half(v[(size_t) t * kv_dim + (i - n0)]));
+    else if (i < n2) ic[(size_t) dst_pos * idx_dim + (i - n1)] = __half_as_ushort(__float2half(ik[(size_t) t * idx_dim + (i - n1)]));
 }
 
 __global__ void layer_norm_q8_decode_kernel(const float* __restrict__ x, const float* __restrict__ w,
@@ -1407,19 +2046,22 @@ __global__ void layer_norm_q8_decode_kernel(const float* __restrict__ x, const f
                                             int n, float eps) {
     __shared__ float part[kWarp];
     extern __shared__ float sh_l[];
+    const int tok = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
+    const float* xt = x + (size_t) tok * (size_t) n;
+    float* yt = y + (size_t) tok * (size_t) n;
     float s = 0.0f;
-    for (int i = tid; i < n; i += (int) blockDim.x) s += x[i];
+    for (int i = tid; i < n; i += (int) blockDim.x) s += xt[i];
     const float mean = block_sum_n(s, part) / (float) n;
     float v = 0.0f;
     for (int i = tid; i < n; i += (int) blockDim.x) {
-        const float d = x[i] - mean;
+        const float d = xt[i] - mean;
         v += d * d;
     }
     const float scale = 1.0f / sqrtf(block_sum_n(v, part) / (float) n + eps);
     for (int i = tid; i < n; i += (int) blockDim.x) {
-        const float val = (x[i] - mean) * scale * w[i] + b[i];
-        y[i] = val;
+        const float val = (xt[i] - mean) * scale * w[i] + b[i];
+        yt[i] = val;
         sh_l[i] = val;
     }
     __syncthreads();
@@ -1428,7 +2070,7 @@ __global__ void layer_norm_q8_decode_kernel(const float* __restrict__ x, const f
     const int nb = n / 32;
     for (int blk = warp; blk < nb; blk += nw) {
         const int i = blk * 32 + lane;
-        q81_store(sh_l[i], i, y_q8);
+        q81_store(sh_l[i], tok * n + i, y_q8);
     }
 }
 
@@ -1908,19 +2550,20 @@ bool decode_router_latent(const void* gate_f32, const void* latent_q8, const flo
 }
 
 void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint16_t* k_cache, uint16_t* v_cache,
-                        uint16_t* idx_keys, int kv_dim, int idx_dim, int64_t pos, void* stream) {
+                        uint16_t* idx_keys, int kv_dim, int idx_dim, int64_t pos, void* stream, int rows) {
     const int total = 2 * kv_dim + idx_dim;
-    if (total <= 0) return;
-    store_f16_3_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t) stream>>>(k, v, idx_k, k_cache, v_cache,
-                                                                              idx_keys, kv_dim, idx_dim,
-                                                                              (long long) pos);
+    if (total <= 0 || rows <= 0) return;
+    dim3 grid((unsigned) ((total + 255) / 256), (unsigned) rows);
+    store_f16_3_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(k, v, idx_k, k_cache, v_cache, idx_keys, kv_dim,
+                                                                idx_dim, (long long) pos);
     check_launch("store_f16_3_decode");
 }
 
 void layer_norm_q8_decode(const float* x, const float* w, const float* b, float* y, void* y_q8, int n, float eps,
-                          void* stream) {
-    if (n <= 0) return;
-    layer_norm_q8_decode_kernel<<<1, 128, (size_t) n * sizeof(float), (cudaStream_t) stream>>>(x, w, b, y, y_q8, n, eps);
+                          void* stream, int rows) {
+    if (n <= 0 || rows <= 0) return;
+    layer_norm_q8_decode_kernel<<<(unsigned) rows, 128, (size_t) n * sizeof(float), (cudaStream_t) stream>>>(
+        x, w, b, y, y_q8, n, eps);
     check_launch("layer_norm_q8_decode");
 }
 
@@ -2078,6 +2721,16 @@ void idx_score4(const float* q, const float* w, const uint16_t* keys, float* sco
         check_launch("idx_score4 decode");
         return;
     }
+    static const bool tc_on = [] {
+        const char* v = std::getenv("STRATA_NEMO_IDX4_TC");
+        return !(v && v[0] == '0');
+    }();
+    if (tc_on && rows >= 2 && n_pool >= 64 && nemo_device_is_sm80()) {
+        const dim3 grid((unsigned) ((n_pool + 31) / 32), (unsigned) ((rows + 3) / 4));
+        idx_score4_tc_kernel<<<grid, 128, 0, s>>>(q, w, keys, score, score_stride, rows, (long long) pos, wscale);
+        check_launch("idx_score4 tc");
+        return;
+    }
     int warps = rows < 16 ? rows : 16;
     const dim3 grid((unsigned) ((n_pool + kIdxTile - 1) / kIdxTile), (unsigned) ((rows + warps - 1) / warps));
     idx_score4_prompt_kernel<<<grid, (unsigned) warps * 32, 0, s>>>(q, w, keys, score, score_stride, rows,
@@ -2132,36 +2785,90 @@ bool attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
         const char* v = std::getenv("STRATA_NEMO_ATTN_SPLIT");
         return !(v && v[0] == '0');
     }();
-    // Shared-KV batched Split-K MQA path for dense causal decode/verify (n = 1..16, head_dim = 256, n_head = 16):
-    // reads K/V once per split into 16 KiB shared memory across all 16 heads and 1-2 tokens, with optional fused Q8_1.
-    if (head_dim == 256 && n_head == 16 && dense_rows >= rows && rows >= 1 && rows <= 16 && partial != nullptr &&
-        split_on) {
+    // Shared-KV batched Split-K MQA path for dense OR sparse decode/verify (n = 1..16, head_dim = 256, n_head = 16):
+    // reads K/V once per split into shared memory across all 16 heads (with SM80+ cp.async double-buffering on
+    // Ampere+), and optionally fuses Q8_1 quantization of out into out_q8 for wo_a.
+    if (head_dim == 256 && n_head == 16 && rows >= 1 && rows <= 16 && partial != nullptr && split_on) {
         const size_t avail = partial_floats > 0 ? partial_floats : ((size_t) n_head * kAttSplits * 258u);
-        const int max_by_buf = (int) (avail / ((size_t) rows * (size_t) n_head * 258u));
-        const int max_keys = (int) (pos + rows);
-        if (max_by_buf >= 1 && max_keys > 0) {
+        auto run_dense_split = [&](const float* qp, int64_t p0, int nr, float* op, void* oq8) -> bool {
+            const int max_by_buf = (int) (avail / ((size_t) nr * (size_t) n_head * 258u));
+            const int max_keys = (int) (p0 + nr);
+            if (max_by_buf < 1 || max_keys <= 0) return false;
             const int max_sp = std::min(kAttSplits, max_by_buf);
             const int splits = std::max(1, std::min(max_sp, (max_keys + 63) / 64));
             const int per = (max_keys + splits - 1) / splits;
-            const size_t slots = (size_t) rows * (size_t) n_head * (size_t) splits;
+            const size_t slots = (size_t) nr * (size_t) n_head * (size_t) splits;
             float* pm = partial;
             float* pl = pm + slots;
             float* pacc = pl + slots;
-            if (rows == 1) {
+            if (nr == 1) {
                 dim3 grid((unsigned) splits, 1u);
-                attend_mqa_split_kernel<1><<<grid, 512, 0, s>>>(q, k_cache, v_cache, at, rows, scale, splits, per, pm,
-                                                                pl, pacc);
+                attend_mqa_split_kernel<1><<<grid, 512, 0, s>>>(qp, k_cache, v_cache, (long long) p0, nr, scale, splits,
+                                                                per, pm, pl, pacc);
             } else {
-                dim3 grid((unsigned) splits, (unsigned) ((rows + 1) / 2));
-                attend_mqa_split_kernel<2><<<grid, 512, 0, s>>>(q, k_cache, v_cache, at, rows, scale, splits, per, pm,
-                                                                pl, pacc);
+                dim3 grid((unsigned) splits, (unsigned) ((nr + 1) / 2));
+                attend_mqa_split_kernel<2><<<grid, 512, 0, s>>>(qp, k_cache, v_cache, (long long) p0, nr, scale, splits,
+                                                                per, pm, pl, pacc);
             }
             check_launch("attend mqa split");
-            dim3 cgrid((unsigned) n_head, (unsigned) rows);
-            attend_split_combine_kernel<<<cgrid, 256, 0, s>>>(pm, pl, pacc, n_head, splits, head_dim, out, out_q8);
+            dim3 cgrid((unsigned) n_head, (unsigned) nr);
+            attend_split_combine_kernel<<<cgrid, 256, 0, s>>>(pm, pl, pacc, n_head, splits, head_dim, op, oq8);
             check_launch("attend mqa combine");
-            return out_q8 != nullptr;
+            return true;
+        };
+        auto run_sparse_split = [&](const float* qp, const int32_t* sp, int64_t p0, int nr, float* op,
+                                    void* oq8) -> bool {
+            const int max_by_buf = (int) (avail / ((size_t) nr * (size_t) n_head * 258u));
+            if (max_by_buf < 1 || top_k <= 0 || sp == nullptr) return false;
+            const int max_sp = std::min(kAttSplits, max_by_buf);
+            const int splits = std::max(1, std::min(max_sp, (top_k + 63) / 64));
+            const int per = (top_k + splits - 1) / splits;
+            const size_t slots = (size_t) nr * (size_t) n_head * (size_t) splits;
+            float* pm = partial;
+            float* pl = pm + slots;
+            float* pacc = pl + slots;
+            dim3 grid((unsigned) splits, (unsigned) nr);
+            attend_mqa_sparse_split_kernel<<<grid, 512, 0, s>>>(qp, k_cache, v_cache, sp, sel_stride, top_k,
+                                                                (long long) p0, scale, splits, per, pm, pl, pacc);
+            check_launch("attend mqa sparse split");
+            dim3 cgrid((unsigned) n_head, (unsigned) nr);
+            attend_split_combine_kernel<<<cgrid, 256, 0, s>>>(pm, pl, pacc, n_head, splits, head_dim, op, oq8);
+            check_launch("attend mqa sparse combine");
+            return true;
+        };
+        if (dense_rows >= rows) {
+            if (run_dense_split(q, pos, rows, out, out_q8)) return out_q8 != nullptr;
+        } else if (dense_rows == 0) {
+            if (run_sparse_split(q, sel, pos, rows, out, out_q8)) return out_q8 != nullptr;
+        } else {
+            const size_t row_f = (size_t) n_head * (size_t) head_dim;
+            const size_t q8_row = (size_t) (head_dim / 32) * (size_t) n_head * 36u;
+            const bool ok_d = run_dense_split(q, pos, dense_rows, out, out_q8);
+            const bool ok_s =
+                ok_d && run_sparse_split(q + (size_t) dense_rows * row_f, sel + (size_t) dense_rows * sel_stride,
+                                         pos + dense_rows, rows - dense_rows, out + (size_t) dense_rows * row_f,
+                                         out_q8 ? ((uint8_t*) out_q8 + (size_t) dense_rows * q8_row) : nullptr);
+            if (ok_s) return out_q8 != nullptr;
         }
+    }
+    // Shared-KV sparse MQA prefill (rows > 16, head_dim = 256, n_head = 16, dense_rows == 0):
+    // SM80+ uses Tensor Core Flash Sparse MQA (cp.async + ldmatrix + mma.m16n8k16), while HIP / pre-SM80
+    // (or STRATA_NEMO_SPARSE_TC=0) uses portable 16-head Shared-KV sparse MQA (16x VRAM bandwidth reduction).
+    if (head_dim == 256 && n_head == 16 && rows > 16 && dense_rows == 0 && top_k > 0 && sel != nullptr) {
+        static const bool sparse_tc_on = [] {
+            const char* v = std::getenv("STRATA_NEMO_SPARSE_TC");
+            return !(v && v[0] == '0');
+        }();
+        if (sparse_tc_on && nemo_device_is_sm80()) {
+            attend_mqa_sparse_tc_kernel<<<(unsigned) rows, 128, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k, at,
+                                                                        scale, out);
+            check_launch("attend mqa sparse tc");
+        } else {
+            attend_mqa_sparse_shared_kernel<<<(unsigned) rows, 512, 0, s>>>(q, k_cache, v_cache, sel, sel_stride, top_k,
+                                                                            at, scale, out);
+            check_launch("attend mqa sparse shared");
+        }
+        return false;
     }
     if (rows == 1 && head_dim == 256 && partial != nullptr && split_on) {
         const bool dense = dense_rows > 0;

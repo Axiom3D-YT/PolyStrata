@@ -117,13 +117,13 @@ void hc3_add_update(float* r, const float* wmix, const float* update, int n_embd
 bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut, const void* shortcut_q8,
                           float* out, int n_embd, int n_expert, int latent, void* stream, int n_tokens = 1);
 
-/// Decode attention: store three fp16 rows (K, V, indexer K) to their caches in one launch.
+/// Decode/verify attention: store `rows` fp16 rows (K, V, indexer K) to their caches in one launch.
 void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint16_t* k_cache, uint16_t* v_cache,
-                        uint16_t* idx_keys, int kv_dim, int idx_dim, int64_t pos, void* stream);
+                        uint16_t* idx_keys, int kv_dim, int idx_dim, int64_t pos, void* stream, int rows = 1);
 
-/// Decode attention: layer norm of xn into fo and its Q8_1 image for the indexer query projection.
+/// Decode/verify attention: layer norm of `rows` rows of xn into fo and their Q8_1 image for idx_q_b.
 void layer_norm_q8_decode(const float* x, const float* w, const float* b, float* y, void* y_q8, int n, float eps,
-                          void* stream);
+                          void* stream, int rows = 1);
 
 /// GDP's recurrent delta-rule updates: r = 3 Householder updates per token, decay on update 0 only, output read on
 /// update r-1.  When fuse_l2_norm is true, q_norm and k_norm are raw conv outputs normalized in-register/SMEM
