@@ -10,6 +10,7 @@
 #include "cpu_experts.hpp"
 #include "basinkv.hpp"
 #include "engine.hpp"
+#include "nemochonk_kernels.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -34,12 +35,19 @@ protected:
     void on_loaded() override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return true; }
+    bool supports_snap16() const override { return true; }
+    bool ro_verify_supported() const override;
+    bool ro_verify_active(int t) const override;
+    void alloc_ro_verify() override;
+    void commit_ro_verify(int n) override;
+    int head_key(int il, int n) const override;
     void alloc_caches() override;
     void assign_scratch() override;
     bool scratch_layouts() const override { return true; }
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     void on_reset() override;
+    void on_eval_abort() override;
     void on_end_read() override;
     int widest() const override;
     int streams() const override { return 3; }
@@ -76,6 +84,7 @@ private:
         float* gdp_state = nullptr;    ///< heads * v_dim * dim in state_
         size_t state_off = 0;          ///< floats from state_
         size_t state_len = 0;          ///< conv_state + gdp_state floats
+        int ro_idx = -1;               ///< index in h_gdp_ro_ / d_gdp_ro_ when ro_verify is active
 
         // Full attention + indexer
         Dev wq_a, wk_a, wv_a, wo_a;
@@ -114,15 +123,22 @@ private:
         const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
         return idx < warm_pin_.size() ? warm_pin_[idx] : nullptr;
     }
-    const uint8_t* dec_steal_src(int il, int e, bool& is_pinned) const noexcept {
-        if (const uint8_t* wp = warm_pin_has(il, e)) {
-            is_pinned = true;
-            return wp;
+    struct StealSrc {
+        const uint8_t* up = nullptr;
+        const uint8_t* down = nullptr;
+        bool pinned = false;
+        bool contiguous = false;
+    };
+    StealSrc dec_steal_src(const Layer& L, int il, int e) const noexcept {
+        if (const uint8_t* wp = warm_pin_has(il, e)) return {wp, wp + L.gu2(), true, true};
+        if (const uint8_t* p = pool_has(il, e)) return {p, p + L.gu2(), false, true};
+        if (const uint8_t* m = mirror(il, e)) return {m, m + L.gu2(), false, true};
+        if (soft_mmap_ && !kept_.empty()) {
+            const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+            if (idx < kept_.size() && kept_[idx])
+                return {L.exp_gate + (size_t) e * L.gu_stride, L.exp_down + (size_t) e * L.d_bytes, false, false};
         }
-        is_pinned = false;
-        if (const uint8_t* p = pool_has(il, e)) return p;
-        if (const uint8_t* m = mirror(il, e)) return m;
-        return nullptr;
+        return {};
     }
     void touch_pool_slot(int il, int e, bool promote) noexcept {
         if (!pool_ || pool_of_.empty()) return;
@@ -135,8 +151,17 @@ private:
         pool_tick_[(size_t) s] = pool_now_;
         pool_ref_[(size_t) s] = 1;
     }
+    void begin_decode_cpu_reads_vec(const Layer& L, int il, std::vector<CpuExpert>& jobs);
     void begin_decode_cpu_reads(const Layer& L, int il);
+    void run_decode_cpu_experts_vec(const Layer& L, int il, int n, std::vector<CpuExpert>& jobs,
+                                    const float* h_lat_in, float* h_lat_out, double* out_ms = nullptr);
     void finish_decode_cpu_experts(const Layer& L, int il, int n, const float* h_lat_in, float* h_lat_out);
+    bool can_nemo_defer(int il, int n) const noexcept {
+        return opt_.defer_rank >= 0 && defer_aside_ != nullptr && !all_cached() && !block_pass_ && !recording_ &&
+               il >= 0 && il < last_moe_il_ && n >= 1 && n <= kDecFastMax;
+    }
+    void drain_nemo_defer(bool apply, int expect_n = -1);
+    void launch_nemo_defer(const Layer& L, int il, int n, const float* h_lat_src);
     void ensure_mtp_leviathan_scratch();
     void repack_q8_planes();
     int latent_dim() const { return latent_; }
@@ -205,6 +230,22 @@ private:
     std::vector<int> dec_steal_slot_;
     std::vector<DecRoute> dec_cold_routes_, dec_steal_routes_;
     std::vector<DecGroup> dec_steal_groups_;
+    // Opt-in async tail-expert deferral (--defer-rank N, strictly OFF when opt_.defer_rank < 0).
+    int last_moe_il_ = -1;
+    struct NemoDefer {
+        bool active = false;
+        int prev_il = -1;
+        int n = 0;
+        double cpu_ms = 0.0;
+        std::vector<CpuExpert> jobs;
+        std::vector<size_t> pinned_slots;
+        std::function<void()> task;
+    };
+    NemoDefer nemo_def_;
+    std::vector<CpuExpert> dec_def_cpu_;
+    std::vector<uint8_t> dec_sync_exp_;
+    float *h_def_in_ = nullptr, *h_def_out_ = nullptr;
+    float *def_lat_dev_ = nullptr, *def_rms_inv_ = nullptr;
 
     // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
     static constexpr int kGpuRouteChunk = 512;
@@ -284,7 +325,16 @@ private:
     uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
     float *part_out_ = nullptr, *part_ml_ = nullptr, *awork_ = nullptr, *basin_score_ = nullptr;
     size_t basin_score_floats_ = 0;
+    size_t att_part_floats_ = 0;
     int basin_stage_rows_ = 2048, basin_chunk_ = 256;
+
+    // Read-only speculative verify stash for the 32 GDP layers (eliminates 2 of 3 FP32 rollback snapshot slots).
+    bool ro_verify_en_ = true;
+    int gdp_ro_max_rows_ = 0;
+    int gdp_ro_count_ = 0;
+    float* gdp_ro_buf_ = nullptr;
+    std::vector<nemochonk::GdpRoLayer> h_gdp_ro_;
+    nemochonk::GdpRoLayer* d_gdp_ro_ = nullptr;
 };
 
 }  // namespace strata::poly

@@ -52,6 +52,8 @@ void dot_mxfp4_q8_0_rows_avx2(int n, int rows, float* s, const void* w, const vo
 void dot_mxfp4_q8_0_rows_scaled_avx2(int n, int rows, float* s, const void* w, const void* const* a,
                                      const float* const* dy);
 void dot_mxfp4_q8_0_x4_avx2(int n, float out[4], const void* w_base, size_t row_bytes, const void* vy);
+void dot_mxfp4_q8_0_x2_m2_avx2(int n, float s0[2], float s1[2], const void* w_base, size_t row_bytes,
+                               const void* const a[2], const float* const dy[2]);
 }  // namespace detail
 #endif
 
@@ -186,12 +188,16 @@ void dot_bf16(int n, float* s, const void* w, const void* a) {
     *s = (float) acc;
 }
 
+using Mxfp4X2M2Fn = void (*)(int n, float s0[2], float s1[2], const void* w_base, size_t row_bytes,
+                             const void* const a[2], const float* const dy[2]);
+
 struct Rows {
     DotFn dot = nullptr;
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Mxfp4RowsScalesFn dots_sc = nullptr;   // dots with precomputed activation block scales, where there is one
     Mxfp4X2RowsPrepFn x2prep = nullptr;    // two weight rows sharing prepared activations, where there is one
     Mxfp4X2RowsSignFn x2sign = nullptr;    // two weight rows, sign trick, packed codes + scales only
+    Mxfp4X2M2Fn x2_m2 = nullptr;           // two weight rows against two activation rows (AVX2 MXFP4)
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
     int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
@@ -230,6 +236,8 @@ Rows rows_of(int type) {
 #ifdef STRATA_POLY_HAVE_CPU_MXFP4_AVX2
     if (r.x4 == nullptr && t->type == Q::Type::MXFP4 && arith == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2))
         r.x4 = detail::dot_mxfp4_q8_0_x4_avx2;
+    if (r.x2prep == nullptr && t->type == Q::Type::MXFP4 && arith == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2))
+        r.x2_m2 = detail::dot_mxfp4_q8_0_x2_m2_avx2;
 #endif
     r.act = act->fn;
     r.blck = t->blck;
@@ -303,6 +311,12 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
         return;
     }
     const bool scaled = dy != nullptr && t.dots_sc != nullptr;
+    if (m == 2 && dy != nullptr && t.x2_m2 != nullptr) {
+        int q = 0;
+        for (; q + 1 < nr; q += 2) t.x2_m2(n, s[q], s[q + 1], w + (size_t) q * row_bytes, row_bytes, a, dy);
+        if (q < nr) t.dots_sc(n, 2, s[q], w + (size_t) q * row_bytes, a, dy);
+        return;
+    }
     if (nr == 4 && t.x4 && !(m > 1 && (t.dots || scaled))) {
         for (int k = 0; k < m; ++k) {
             float o[4];
