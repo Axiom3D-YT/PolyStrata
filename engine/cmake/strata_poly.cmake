@@ -373,15 +373,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, and the 8-token AVX2 / AVX-VNNI kernels.
   if(STRATA_CPU_X86)
     add_library(strata_poly_cpu_iq8 STATIC src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
-                                       src/poly/cpu_mxfp4_avx512.cpp)
+                                       src/poly/cpu_mxfp4_avx2.cpp src/poly/cpu_mxfp4_avx512.cpp)
     target_include_directories(strata_poly_cpu_iq8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1
+                                                           STRATA_POLY_HAVE_CPU_MXFP4_AVX2=1
                                                            STRATA_POLY_HAVE_CPU_MXFP4_AVX512=1)
     set_property(SOURCE src/poly/cpu_experts.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_POLY_HAVE_IQ2XS_AVX2=1)
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag(-mavxvnni STRATA_POLY_HAS_MAVXVNNI)
     if(MSVC)
-      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                  src/poly/cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni")
       else()
@@ -395,7 +397,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
         set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       endif()
     else()
-      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq2xs_avx2.cpp
+                                  src/poly/cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       set_source_files_properties(src/poly/cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                   "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
       if(STRATA_POLY_HAS_MAVXVNNI)

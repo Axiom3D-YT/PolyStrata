@@ -5658,13 +5658,16 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     if (name != "gemma4" && (o.kv_format == KvFmt::kInt8 || o.kv_format == KvFmt::kInt8K))
         throw std::runtime_error("--kv int8 and --kv int8k are Gemma 4's; for a qwen35moe or kolibri1 model use "
                                  "--kv q8_0 (this is a '" + name + "' model)");
-    // route_cached(): the engine's is qwen35moe's/qwen4exp's router (softmax weights); Inkling 2 has its own
-    if (o.cache_bias > 0.f && !qwen35 && !qwen4 && !inkling)
-        throw std::runtime_error("--cache-bias is supported for qwen35moe, qwen4exp and Inkling 2 models; this is a '" +
-                                 name + "' model");
-    if ((o.cache_bias_from_rank > 0 || o.consensus_bias > 0.f) && !qwen35 && !qwen4)
-        throw std::runtime_error("--cache-bias-from-rank and --consensus-bias are supported for qwen35moe and qwen4exp "
-                                 "models; this is a '" + name + "' model");
+    // route_cached(): qwen35moe/qwen4exp use softmax weights; Inkling 2 and nemochonk have their own routers
+    if (o.cache_bias > 0.f && !qwen35 && !qwen4 && !inkling && !nemochonk)
+        throw std::runtime_error(
+            "--cache-bias is supported for qwen35moe, qwen4exp, nemochonk and Inkling 2 models; this is a '" + name +
+            "' model");
+    if ((o.cache_bias_from_rank > 0 || o.consensus_bias > 0.f) && !qwen35 && !qwen4 && !nemochonk)
+        throw std::runtime_error(
+            "--cache-bias-from-rank and --consensus-bias are supported for qwen35moe, qwen4exp and nemochonk "
+            "models; this is a '" +
+            name + "' model");
     const bool gemma4 = name == "gemma4";
     if ((!o.attn_requant.empty() || o.loop_bf16) && !inkling)
         throw std::runtime_error("--attn-requant and --loop-bf16 are Inkling 2's; this is a '" + name + "' model");
@@ -5698,9 +5701,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (!parse_dense_requant(o.dense_requant, dt, dhead))
             throw std::runtime_error("--dense-requant takes q4_k, q4_0, q5_0, q5_k or iq4_nl (with optional +head "
                                      "suffix), not \"" + o.dense_requant + "\"");
-        if (!qwen4)
-            throw std::runtime_error("--dense-requant is supported for qwen4exp models only; this is a '" + name +
-                                     "' model");
+        if (!qwen4 && name != "nemochonk")
+            throw std::runtime_error("--dense-requant is supported for qwen4exp and nemochonk models only; this is a '" +
+                                     name + "' model");
     }
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
@@ -5900,7 +5903,8 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
 #endif
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16 && !is_custom_mat) mats_.push_back(d);   // (the second pass's)
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
+    if (dense_ && dense_tc_ && !(custom_moe_in_head() && name == "output.weight"))
+        dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
 #endif
     return d;
 }
@@ -5970,11 +5974,11 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             std::vector<uint8_t> q(out);
             std::vector<float> f(rows * (size_t) n_in);
             const uint8_t* src = (const uint8_t*) home(*t).data(*t);
-            Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
+            Workers pool(std::max(1u, std::thread::hardware_concurrency()));
             for (size_t r0 = 0; r0 < (size_t) n_out; r0 += rows) {
                 const size_t m = std::min(rows, (size_t) n_out - r0);
-                pool.run((int) ((m + 255) / 256), [&](int k) {
-                    const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
+                pool.run((int) ((m + 63) / 64), [&](int k) {
+                    const size_t a = (size_t) k * 64, b = std::min(m, a + 64);
                     type_to_floats(t->type, src + (r0 + a) * in_row, f.data() + a * n_in, (int64_t) ((b - a) * n_in));
                     quantize(f.data() + a * n_in, q.data() + (r0 + a) * row, (int64_t) ((b - a) * n_in));
                 });
@@ -7103,9 +7107,11 @@ void Engine::start_async_ranker() {
                     auto& vc = sc.vict[(size_t) c];
                     auto& cc = sc.cand[(size_t) c];
                     auto& oc = sc.once[(size_t) c];
+                    const float draft_boost =
+                        (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? opt_.draft_cache_boost : 1.0f;
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t i = (size_t) il * ne + (size_t) e;
-                        const float r = p->req_recent[i];
+                        const float r = draft_boost > 1.0f ? p->req_recent[i] * draft_boost : p->req_recent[i];
                         const int64_t pr = prior_.empty() ? 0 : prior_[i];
                         if (p->req_resident[i]) {
                             vc.push_back({il, e, r, pr});
@@ -7241,9 +7247,11 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         auto& vc = sc.vict[(size_t) L.trade];
         auto& cc = sc.cand[(size_t) L.trade];
         auto& oc = sc.once[(size_t) L.trade];
+        const float draft_boost =
+            (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? opt_.draft_cache_boost : 1.0f;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
-            const float r = recent[i];
+            const float r = draft_boost > 1.0f ? recent[i] * draft_boost : recent[i];
             const int64_t pr = prior_.empty() ? 0 : prior_[i];
             if (resident[i]) {
                 vc.push_back({il, e, r, pr});
@@ -9652,7 +9660,7 @@ void Engine::init_warm_swaps() {
         const Layer& L = layers_[c.layer];
         const size_t e = (size_t) c.expert;
         std::memcpy(dst, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-        std::memcpy(dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+        if (L.u_bytes > 0) std::memcpy(dst + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
         std::memcpy(dst + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
         table[(size_t) c.layer * n_expert_ + e] = dst;
         dst += c.raw_bytes;
@@ -10171,12 +10179,13 @@ void Engine::load(const Options& o) {
         const MetaValue* ga = gg_->get("general.architecture");
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
         const bool is_qwen35 = ga && ga->s == "qwen35moe";
-        if ((!opt_.draft_vocab_file.empty() || opt_.draft_head_q4) && !is_qwen4)
-            throw std::runtime_error("--draft-vocab-file and --draft-head-q4 are supported only for qwen4exp");
+        const bool is_nemochonk = ga && ga->s == "nemochonk";
+        if ((!opt_.draft_vocab_file.empty() || opt_.draft_head_q4) && !is_qwen4 && !is_nemochonk)
+            throw std::runtime_error("--draft-vocab-file and --draft-head-q4 are supported only for qwen4exp and nemochonk");
         if (!opt_.ple_gguf.empty() && !is_qwen4)
             throw std::runtime_error("--ple-gguf is supported only for qwen4exp");
-        if (opt_.prefill_cache_bias > 0.f && !is_qwen35 && !is_qwen4)
-            throw std::runtime_error("--prefill-cache-bias is supported only for qwen35moe and qwen4exp");
+        if (opt_.prefill_cache_bias > 0.f && !is_qwen35 && !is_qwen4 && !is_nemochonk)
+            throw std::runtime_error("--prefill-cache-bias is supported only for qwen35moe, qwen4exp and nemochonk");
     }
     if (opt_.prefill_cache_bias > 0.f || opt_.prefill_prefetch) {
         std::fprintf(stderr, "strata-poly: prefill TTFT opt: cache_bias=%.3f (max=%d) prefetch=%s\n",
@@ -10490,7 +10499,7 @@ void Engine::load(const Options& o) {
         // STRATA_POLY_DENSE_TC_KEEP=0 restores lazy per-read allocation.
         const MetaValue* ga = gg_->get("general.architecture");
         const char* keep = std::getenv("STRATA_POLY_DENSE_TC_KEEP");
-        const bool keep_q4 = (ga && ga->s == "qwen4exp") && !(keep && keep[0] == '0');
+        const bool keep_q4 = (ga && (ga->s == "qwen4exp" || ga->s == "nemochonk")) && !(keep && keep[0] == '0');
         dense_tc_ = std::make_unique<DenseTc>(keep_q4);
     }
     if (prefill_fast_enabled() && !opt_.dump && opt_.prompt_batch == 1024 && opt_.max_context >= 2048) {
@@ -11195,7 +11204,8 @@ void Engine::load(const Options& o) {
     build_mirror();
 #if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
     // Reserve the checkpoint and the follower's required upload buffers before any optional pinned bytes.
-    if (const auto* arch = gg_->get("general.architecture"); arch && arch->s == "qwen4exp" && opt_.batch > 0) {
+    if (const auto* arch = gg_->get("general.architecture");
+        arch && ((arch->s == "qwen4exp" && opt_.batch > 0) || arch->s == "nemochonk")) {
         init_warm_swaps();
         if (!warm_pin_.empty()) {
             keep = ram_keep();
@@ -13405,7 +13415,8 @@ void Engine::pool_ahead(int j, int n, size_t part, int k) {
         for (int r = 0; r < n; ++r) {
             if (q >= m[r]) continue;
             const size_t e = (size_t) top[r][q], x = (size_t) j * ne + e;
-            if (L.slot[e] || (!kept_.empty() && kept_[x]) || has_cold_lut(j, (int) e) || pool_of_[x] >= 0) continue;
+            if (L.slot[e] || (!warm_pin_.empty() && warm_pin_[x]) || (!kept_.empty() && kept_[x]) ||
+                has_cold_lut(j, (int) e) || pool_of_[x] >= 0) continue;
             const size_t v = pool_victim(j);
             if (v == SIZE_MAX) return;   // no slot to spare; what was queued is still read
             if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
@@ -14921,7 +14932,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
 void Engine::moe_add(int n) { axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_); }
 
 bool Engine::can_defer_step(int il) const {
-    if (opt_.defer_rank < 0 || all_cached() || il < lo_ || il >= hi_) return false;
+    if (custom_moe_in_head() || opt_.defer_rank < 0 || all_cached() || il < lo_ || il >= hi_) return false;
     for (int j = il + 1; j < hi_; ++j)
         if (layers_[(size_t) j].moe) return true;
     return false;
@@ -21910,7 +21921,7 @@ void Engine::run(const int32_t* tokens, int n) {
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
     const bool will_bell = bell_on(n);
-    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && !will_bell && halves_;
+    const bool halves = !custom_moe_in_head() && !defer_call && n > 1 && windowed_ && !card_routes() && !will_bell && halves_;
     const bool like_alone = n > 1 && windowed_ && !halves && !will_bell && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
     const auto up = [&](int il, int m, size_t rec) {
@@ -21920,7 +21931,7 @@ void Engine::run(const int32_t* tokens, int n) {
         if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, m); });
         else layer_head(L, il, m);
         card_picks = false;
-        if (!L.moe || batched(L, m)) return;
+        if (!L.moe || custom_moe_in_head() || batched(L, m)) return;
         // the picks straight into the pinned memory moe() reads: a launch less than d_ids_ and copy2()
         card_picks = like_alone && picks_like_alone(L) && route_card(il, m, h_ids_, h_wts_);
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
@@ -22543,7 +22554,7 @@ void Engine::run(const int32_t* tokens, int n) {
             }
         }
 #endif
-        const bool early_bell = bell_ && bell_early_ring() && card && L.moe && !batched(L, n);
+        const bool early_bell = !custom_moe_in_head() && bell_ && bell_early_ring() && card && L.moe && !batched(L, n);
         if (early_bell) {
             prefetch_layer(il, n);
             const size_t rec = (size_t) n - 1;
@@ -22594,7 +22605,7 @@ void Engine::run(const int32_t* tokens, int n) {
             continue;
         }
         up(il, n, (size_t) n - 1);
-        if (!L.moe) continue;
+        if (!L.moe || custom_moe_in_head()) continue;
         if (batched(L, n)) {
             if (pending.active) {
                 defer_finish(pending);
@@ -23574,7 +23585,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence;
     //  nor when --consensus-bias is active on real decode rows, so all R rows share one C_forced set as on GPU)
-    const bool can_halve = !whole && !direct_bell && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
+    const bool can_halve = !custom_moe_in_head() && !whole && !direct_bell && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
                            !all_cached() && !(opt_.consensus_bias > 0.f && !in_step_guesses_) && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
     const bool prev_recorded = std::exchange(recorded_, false);
@@ -23744,7 +23755,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                 pos_ = at[(size_t) i];
             }
         }
-        if (!L.moe) continue;
+        if (!L.moe || custom_moe_in_head()) continue;
         if (batched(L, R)) {
             if (step_pending.active) {
                 defer_finish(step_pending);
@@ -24342,7 +24353,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             n_rows_of_ = R;
             layer_head(L, il, R);
             rows_of_ = nullptr;
-            if (!L.moe) continue;
+            if (!L.moe || custom_moe_in_head()) continue;
             if (batched(L, R)) {
                 moe_rows(L, il, R);
             } else {
@@ -25326,7 +25337,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
 void Engine::layer(int il, int n) {
     Layer& L = layers_[(size_t) il];
     layer_head(L, il, n);
-    if (!L.moe) return;
+    if (!L.moe || custom_moe_in_head()) return;
     if (batched(L, n)) {
         moe_rows(L, il, n);
     } else {
@@ -25360,7 +25371,7 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
     const Call& last = calls_[(size_t) (p.first + p.n - 1)];
     r_ = rows;
     pos_ = last.pos;
-    if (L.moe) {
+    if (L.moe && !custom_moe_in_head()) {
         tok_ = pack_tok_.data() + p.at;
         if (batched(L, p.m)) {
             moe_rows(L, il, p.m);
